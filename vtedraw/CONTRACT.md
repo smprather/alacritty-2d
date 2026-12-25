@@ -68,6 +68,10 @@ Context and Canvas are not Send.
         pub fn scroll(&mut self, area: Rect, dy: i32) -> Result<Vec<Rect>, Error>;
         /// Rectangles the X server exposed since the last call.
         pub fn take_exposed(&mut self) -> Vec<Rect>;
+        /// Ask the server to report when it gets here, without waiting.
+        pub fn mark_frame(&mut self) -> Result<(), Error>;
+        /// Number of marked frames the server has not finished. Never blocks.
+        pub fn frames_pending(&mut self) -> usize;
         /// Block until the server has processed everything sent.
         pub fn sync(&mut self);
     }

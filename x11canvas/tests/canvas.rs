@@ -604,6 +604,29 @@ fn present_and_scroll_do_not_wait() {
     assert!(took < Duration::from_secs(4), "blocked for {took:?}");
 }
 
+#[test]
+fn frame_marks_report_a_busy_server() {
+    let server = Server::start();
+    let owner = Owner::new(&server);
+    let (_, mut canvas, _) = shown(&server, &owner, 24);
+    assert_eq!(canvas.frames_pending(), 0);
+
+    let pid = server.child.id();
+    Server::signal(pid, "-STOP");
+    canvas.present(&[ALL]).unwrap();
+    canvas.mark_frame().unwrap();
+    canvas.mark_frame().unwrap();
+    let pending = canvas.frames_pending();
+    Server::signal(pid, "-CONT");
+    assert_eq!(pending, 2);
+
+    let start = Instant::now();
+    while canvas.frames_pending() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "marks never confirmed");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// A TCP relay to the server that records each request's opcodes and length.
 type Requests = Arc<Mutex<Vec<(u8, u8, usize)>>>;
 

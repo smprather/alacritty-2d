@@ -191,6 +191,8 @@ pub struct Canvas {
     height: i32,
     exposed: Vec<Rect>,
     in_flight: VecDeque<Scroll>,
+    /// Sequences of the frame markers the server has not reached yet.
+    frames: VecDeque<u64>,
     /// Exposures older than this may have been moved by a forgotten scroll.
     forgotten: u64,
     obscured: bool,
@@ -255,6 +257,7 @@ impl Canvas {
             height,
             exposed: Vec::new(),
             in_flight: VecDeque::new(),
+            frames: VecDeque::new(),
             forgotten: 0,
             obscured: false,
             gone: false,
@@ -387,6 +390,33 @@ impl Canvas {
         !self.in_flight.is_empty() && !self.gone
     }
 
+    /// Ask the server to report when it gets here, without waiting for it.
+    ///
+    /// Call after presenting a frame; `frames_pending` then tells whether the
+    /// server is keeping up. Exposures the server generated before reaching
+    /// the marker have arrived once it is no longer pending.
+    pub fn mark_frame(&mut self) -> Result<(), Error> {
+        self.check()?;
+
+        // Copying a pixel of the pixmap onto itself changes nothing, but the
+        // GC asks for exposures, so the server answers with NoExposure.
+        let pixel = Rect::new(0, 0, 1, 1);
+        let sequence = self.copy(self.back.pixmap, self.back.pixmap, self.scroll_gc, pixel, 0)?;
+        self.frames.push_back(sequence);
+
+        self.conn.flush().map_err(lost)
+    }
+
+    /// Number of marked frames the server has not finished. Never blocks.
+    pub fn frames_pending(&mut self) -> usize {
+        self.drain();
+        // A dead connection or window will never answer.
+        if self.gone || self.conn.flush().is_err() {
+            self.frames.clear();
+        }
+        self.frames.len()
+    }
+
     /// Block until the server has processed everything sent.
     pub fn sync(&mut self) {
         // Any reply will do. A broken connection shows up on the next call.
@@ -438,6 +468,9 @@ impl Canvas {
             // Everything before this request has been fully answered.
             while self.in_flight.front().is_some_and(|s| s.sequence < sequence) {
                 self.in_flight.pop_front();
+            }
+            while self.frames.front().is_some_and(|&frame| frame <= sequence) {
+                self.frames.pop_front();
             }
 
             match event {
