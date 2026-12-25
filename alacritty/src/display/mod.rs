@@ -77,10 +77,14 @@ const BACKWARD_SEARCH_LABEL: &str = "Backward Search: ";
 /// The character used to shorten the visible text like uri preview or search regex.
 const SHORTENER: char = '…';
 
-/// How soon to first look at the CPU renderer's connection after a frame, and the longest wait
-/// while the server stays behind.
+/// How soon to first look at the CPU renderer's connection after a frame.
 const CANVAS_DELAY: Duration = Duration::from_millis(2);
-const MAX_CANVAS_DELAY: Duration = Duration::from_millis(100);
+/// The longest wait between looks while the server is merely slow. A frame which was put off
+/// is drawn this late at worst, so it has to stay short.
+const BUSY_CANVAS_DELAY: Duration = Duration::from_millis(4);
+/// A server which hasn't answered for this long is stalled, and looked at rarely.
+const STALLED_AFTER: Duration = Duration::from_millis(500);
+const STALLED_CANVAS_DELAY: Duration = Duration::from_millis(100);
 
 /// Color which is used to highlight damaged rects when debugging.
 const DAMAGE_RECT_COLOR: Rgb = Rgb::new(255, 0, 255);
@@ -398,6 +402,8 @@ pub struct Display {
 
     /// Current delay between looks at the CPU renderer's connection.
     canvas_delay: Duration,
+    /// When the last frame was sent.
+    presented_at: Instant,
 
     meter: Meter,
 }
@@ -569,6 +575,7 @@ impl Display {
             meter: Default::default(),
             ime: Default::default(),
             canvas_delay: CANVAS_DELAY,
+            presented_at: Instant::now(),
         })
     }
 
@@ -1494,7 +1501,12 @@ impl Display {
         let ready = cpu.ready();
         if busy {
             // Back off, so a stalled server isn't polled busily.
-            self.canvas_delay = cmp::min(self.canvas_delay * 2, MAX_CANVAS_DELAY);
+            let limit = if self.presented_at.elapsed() < STALLED_AFTER {
+                BUSY_CANVAS_DELAY
+            } else {
+                STALLED_CANVAS_DELAY
+            };
+            self.canvas_delay = cmp::min(self.canvas_delay * 2, limit);
             self.schedule_canvas(scheduler);
         }
 
@@ -1505,6 +1517,7 @@ impl Display {
     fn watch_canvas(&mut self, scheduler: &mut Scheduler) {
         if matches!(*self.backend, Backend::Cpu(_)) {
             self.canvas_delay = CANVAS_DELAY;
+            self.presented_at = Instant::now();
             self.schedule_canvas(scheduler);
         }
     }

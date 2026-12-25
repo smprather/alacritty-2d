@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::env;
 use std::ops::{Range, RangeInclusive};
+use std::time::Instant;
 
+use ahash::RandomState;
 use log::{Level, debug, error, log_enabled, trace};
 use winit::raw_window_handle::RawWindowHandle;
 
@@ -37,6 +39,9 @@ const PATTERN_PERIOD: i32 = 8;
 
 /// Marks the ids of cells with such a glyph.
 const ANCHORED_ID: u32 = 1 << 31;
+
+/// Marks the ids of stacks which reach beyond one line.
+const STACK_ID: u32 = 1 << 30;
 
 /// Forget all ids once this many have been handed out.
 const MAX_IDS: usize = 1 << 17;
@@ -131,8 +136,8 @@ fn channels(color: Rgb) -> [u8; 3] {
 /// Numbers for cells, and for stacks of vertically adjacent cells. 0 is empty.
 #[derive(Default)]
 struct Ids {
-    glyphs: HashMap<Glyph, u32>,
-    stacks: HashMap<[u32; 3], u32>,
+    glyphs: HashMap<Glyph, u32, RandomState>,
+    stacks: HashMap<[u32; 3], u32, RandomState>,
 }
 
 impl Ids {
@@ -148,11 +153,12 @@ impl Ids {
     }
 
     fn stack(&mut self, stack: [u32; 3]) -> u32 {
-        if stack == [0; 3] {
-            return 0;
+        // Without neighbours the cell's own id says it all, which saves a lookup.
+        if let [0, own, 0] = stack {
+            return own;
         }
         let anchored = stack.iter().fold(0, |bits, id| bits | (id & ANCHORED_ID));
-        let next = (self.stacks.len() as u32 + 1) | anchored;
+        let next = (self.stacks.len() as u32 + 1) | STACK_ID | anchored;
         *self.stacks.entry(stack).or_insert(next)
     }
 
@@ -496,6 +502,7 @@ impl CpuRenderer {
     /// is going to be drawn on top of the grid.
     pub fn present(&mut self) {
         let Some(frame) = self.frame.take() else { return };
+        let started = Instant::now();
         let Some(canvas) = &self.canvas else { return };
         let (width, height) = canvas.size();
         let size = &frame.size;
@@ -645,9 +652,11 @@ impl CpuRenderer {
                 present.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum();
             trace!(
                 "cpu frame: moved {moved} painted {painted} cells, copies {}, presented {sent} \
-                 pixels in {} rects",
+                 pixels in {} rects, \
+                 us {}",
                 copies.len(),
-                present.len()
+                present.len(),
+                started.elapsed().as_micros()
             );
         }
 
