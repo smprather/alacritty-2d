@@ -113,10 +113,13 @@ def helper_env(display):
 
 def packages():
     """Installed versions of the terminal and VTE: {'xfce4-terminal': str|None, 'vte': str|None}."""
-    if platform_tag() == "host":
-        cmd, names = ["pacman", "-Q"], {"xfce4-terminal": "xfce4-terminal", "vte": "vte3"}
-    else:
+    if platform_tag() != "host":
         cmd, names = ["rpm", "-q"], {"xfce4-terminal": "xfce4-terminal", "vte": "vte291"}
+    elif shutil.which("pacman"):
+        cmd, names = ["pacman", "-Q"], {"xfce4-terminal": "xfce4-terminal", "vte": "vte3"}
+    else:                                   # Debian and Ubuntu
+        cmd = ["dpkg-query", "-W", "-f=${Package} ${Version}"]
+        names = {"xfce4-terminal": "xfce4-terminal", "vte": "libvte-2.91-0"}
     out = {}
     for key, pkg in sorted(names.items()):
         try:

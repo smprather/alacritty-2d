@@ -25,7 +25,7 @@ from xtrp.display import WM_NAMES, WindowManager, XServer
 from xtrp.metrics import DamageWatch, proc_cpu_s
 from xtrp.model import SCHEMA, RunKey, load_builds, write_record
 from xtrp.rfb import RfbClient
-from xtrp.terminal import Terminal
+from xtrp.terminal import FONTS, Terminal
 from xtrp.x11proxy import X11Proxy
 
 MIB = 1 << 20
@@ -52,7 +52,28 @@ PRESETS = collections.OrderedDict((
     ("rtt-sweep", [dict(displays=["xvnc+x11remote"], vnc_encodings=["tight"], rtts=[0, 0.25, 2, 20],
                         wms=["mutter"], sizes=["large"], fonts=["caskaydia"],
                         workloads=["shell-echo", "nvim-type", "nvim-scroll", "bulk-ascii"], iterations=5)]),
+    # Between different terminals (bench/ALACRITTY.md): no WM needed, and DejaVu, whose cells are
+    # matched. xvnc+x11remote runs through the VNC server too.
+    ("compare", [dict(displays=["xvnc", "xvnc+x11remote"], rtts=[0.25], vnc_encodings=["tight"], wms=["none"],
+                      sizes=["large"], fonts=["dejavu"], workloads=ALL_WORKLOADS, iterations=2)]),
 ))
+
+
+def missing_fonts(names):
+    """The families among FONTS[name] for `names` that fontconfig would substitute. Each terminal
+    picks its own substitute, so numbers from different terminals then do not compare."""
+    out = []
+    for name in sorted(set(names)):
+        family = FONTS[name].rsplit(" ", 1)[0]
+        try:
+            r = subprocess.run(["fc-match", "-f", "%{family}", family], env=platform.plain_env(),
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
+                               timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and family not in r.stdout.split(","):
+            out.append(family)
+    return out
 
 
 def expand(preset, builds, iterations=None, wms=None):
@@ -132,9 +153,9 @@ class _Context(object):
             key.size, key.font, key.workload, iteration))
         sys.stderr.flush()
 
-    def record(self, key, iteration, metrics, flags, xlat_info, geometry=None):
+    def record(self, key, iteration, metrics, flags, xlat_info, geometry=None, terminal=None):
         return {"schema": SCHEMA, "key": dict(key._asdict()), "iteration": iteration,
-                "platform": self.platform, "host": {"xlat_info": xlat_info},
+                "platform": self.platform, "host": {"xlat_info": xlat_info}, "terminal": terminal,
                 "geometry": geometry, "metrics": metrics, "flags": flags}
 
 
@@ -225,7 +246,7 @@ def run_one(key, iteration, n_bytes, registry, xs, xlat_info, rfb, proxy, rc, li
     called once the terminal is up."""
     metrics = {}
     flags = {"drain_timeout": False, "errors": []}
-    geometry = None
+    geometry = terminal = None
     wl = workloads.WORKLOADS[key.workload]
     try:
         with contextlib.ExitStack() as stack:
@@ -245,6 +266,7 @@ def run_one(key, iteration, n_bytes, registry, xs, xlat_info, rfb, proxy, rc, li
             stack.callback(term.stop)
             term.start()
             metrics["startup_ms"] = term.startup_ms
+            terminal = term.info()
             if observe is not None:
                 observe(term)
             if proxy is not None:
@@ -293,7 +315,7 @@ def run_one(key, iteration, n_bytes, registry, xs, xlat_info, rfb, proxy, rc, li
                 metrics["x11_requests"] = sum(x11_1["requests"].values()) - sum(x11_0["requests"].values())
     except Exception as e:  # noqa: BLE001 - one broken run must not stop the matrix
         flags["errors"].append(_short_exc(e))
-    return rc.record(key, iteration, metrics, flags, xlat_info, geometry)
+    return rc.record(key, iteration, metrics, flags, xlat_info, geometry, terminal)
 
 
 def _run_group(gkey, runs, registry, out_dir, rc):
@@ -341,6 +363,9 @@ def run_preset(preset, builds, out_dir, iterations=None, builds_path=None, wms=N
         for wm in missing:
             sys.stderr.write("skipped wm %s: not installed\n" % wm)
         runs = [r for r in runs if r[0].wm not in missing]
+    for family in missing_fonts(r[0].font for r in runs):
+        sys.stderr.write("warning: font %r is not installed; each terminal draws with its own substitute\n"
+                         % family)
     groups = collections.OrderedDict()
     for run in runs:
         k = run[0]

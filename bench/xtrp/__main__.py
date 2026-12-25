@@ -67,9 +67,12 @@ def _cmd_report(args):
     except report.PlatformMismatch as e:
         sys.stderr.write("%s\n" % e)
         return 2
+    preamble = [report.flag_summary("base", base), report.flag_summary("cand", cand),
+                report.describe("base", base), report.describe("cand", cand)]
+    preamble = [line + "  " for line in preamble if line]
+    note = report.kind_note(base, cand)
     md = report.render_markdown(rows, cross_platform=args.cross_platform,
-                                preamble=[report.flag_summary("base", base) + "  ",
-                                          report.flag_summary("cand", cand)])
+                                preamble=preamble + (["", note] if note else []))
     data = md.encode("utf-8")          # independent of the locale (Python 3.6 under LANG=C)
     if args.out:
         with open(args.out, "wb") as f:

@@ -162,6 +162,30 @@ def flag_summary(label, records):
     return "%s: %d records, %d with errors, %d drain timeouts" % (label, len(records), errors, drains)
 
 
+def describe(label, records):
+    """One line naming the terminal(s) behind a side's records, or None for records without that."""
+    seen = []
+    for r in records:
+        t = r.get("terminal")
+        if not t:
+            continue
+        cells = (r.get("geometry") or {}).get("cells")
+        parts = [t.get("version"), t.get("vte") and "VTE " + t["vte"], t.get("renderer"), t.get("text_renderer")]
+        text = ", ".join(p for p in parts if p) + (" (%dx%d cells)" % tuple(cells) if cells else "")
+        if text not in seen:
+            seen.append(text)
+    return "%s terminal: %s" % (label, "; ".join(seen)) if seen else None
+
+
+def kind_note(base, cand):
+    """A warning when the two sides are different terminals, else None."""
+    kinds = [{(r.get("terminal") or {}).get("kind") for r in side} - {None} for side in (base, cand)]
+    if not all(kinds) or kinds[0] == kinds[1]:
+        return None
+    return ("> Different terminals: \"Regressions\" below means \"worse than the base terminal\". "
+            "See bench/ALACRITTY.md for which metrics compare like with like.")
+
+
 def _fmt(v):
     if v is None:
         return "-"
