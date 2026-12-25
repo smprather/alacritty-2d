@@ -87,6 +87,9 @@ mod ffi {
             h: c_int,
             color: super::Color,
         );
+        pub fn vtd_begin_batch(ctx: *mut VtdContext);
+        pub fn vtd_end_batch(ctx: *mut VtdContext);
+        pub fn vtd_set_caching(ctx: *mut VtdContext, caching: bool);
         pub fn vtd_draw_cells(
             ctx: *mut VtdContext,
             cells: *const VtdCell,
@@ -311,6 +314,25 @@ impl Context {
     pub fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
         // SAFETY: the context and its target are live.
         unsafe { ffi::vtd_stroke_rect(self.raw.as_ptr(), x, y, w, h, color) }
+    }
+
+    /// Collect drawing until [`Self::end_batch`], to send it in fewer requests with the same
+    /// result. Nothing else may draw on or read the target in between. Nests.
+    pub fn begin_batch(&mut self) {
+        // SAFETY: the context is live.
+        unsafe { ffi::vtd_begin_batch(self.raw.as_ptr()) }
+    }
+
+    /// Draw what was collected.
+    pub fn end_batch(&mut self) {
+        // SAFETY: the context and its target are live.
+        unsafe { ffi::vtd_end_batch(self.raw.as_ptr()) }
+    }
+
+    /// Whether VTE's graphics are rasterised once and reused (the default).
+    pub fn set_caching(&mut self, caching: bool) {
+        // SAFETY: the context and its target are live.
+        unsafe { ffi::vtd_set_caching(self.raw.as_ptr(), caching) }
     }
 
     /// Background, decorations, then text.

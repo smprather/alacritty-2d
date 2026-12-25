@@ -13,3 +13,8 @@ cairo-sys-rs = { version = "0.21.5", features = ["xlib"] }
 [build-dependencies]
 cc = "1.2"
 pkg-config = "0.3"
+
+# For examples/x11bench.rs and the X11 tests.
+[dev-dependencies]
+x11canvas = { path = "../x11canvas" }
+x11rb = { version = "0.13.2", features = ["res"] }

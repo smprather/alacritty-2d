@@ -51,6 +51,7 @@ fn main() {
         .include(manifest.join("include"))
         .files(sources)
         .file(manifest.join("shim/shim.cc"))
+        .file(manifest.join("src/batch.cc"))
         .file(manifest.join("src/vtedraw.cc"));
     for library in probe(false) {
         for path in library.include_paths.iter().filter(|p| p.as_os_str() != "/usr/include") {

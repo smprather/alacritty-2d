@@ -42,6 +42,12 @@ run time when the CPU renderer is selected. X11 first; RHEL 8 port later.
         pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color, alpha: f64);
         pub fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color);
         pub fn draw_cells(&mut self, cells: &[Cell<'_>], style: &Style);
+        /// Collect drawing until end_batch, to send it in fewer requests with
+        /// the same pixels. Don't draw on or read the target in between.
+        pub fn begin_batch(&mut self);
+        pub fn end_batch(&mut self);
+        /// false: draw everything as VTE does, for comparison.
+        pub fn set_caching(&mut self, caching: bool);
     }
 
 `cairo_sys` is the `cairo-sys-rs` crate, the same version in both crates.

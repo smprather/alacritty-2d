@@ -2300,6 +2300,8 @@ dependencies = [
  "cairo-sys-rs",
  "cc",
  "pkg-config",
+ "x11canvas",
+ "x11rb",
 ]
 
 [[package]]
