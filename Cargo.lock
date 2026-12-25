@@ -2840,6 +2840,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "x11canvas"
+version = "0.1.0"
+dependencies = [
+ "cairo-sys-rs",
+ "x11rb",
+]
+
+[[package]]
 name = "x11rb"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
