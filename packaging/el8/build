@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Build the EL8 tarball in a container. See README.md.
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+usage: packaging/el8/build [options]
+  --base IMAGE     base image (almalinux:8.10; rockylinux:8, ubi8/ubi also)
+  --rust HOW       rustup (default), distro, or the directory of a toolchain
+                   which runs on EL8 (holds bin/cargo and bin/rustc)
+  --ca FILE        extra CA certificate for a network which intercepts TLS
+  --network NAME   passed to docker (use host for a proxy on 127.0.0.1)
+  --vendor DIR     build offline from crates in DIR; made first if missing
+  --no-image       reuse the image as it is (offline machines: docker load)
+  --out DIR        where the tarball goes (dist/)
+HTTPS_PROXY, HTTP_PROXY and NO_PROXY are passed through when set.
+USAGE
+}
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+
+# The half which runs in the container, with the sources on /src.
+inside() {
+    # Unset variables are fine in Red Hat's enable script.
+    set +u
+    # shellcheck disable=SC1091
+    source /opt/rh/gcc-toolset-14/enable
+    set -u
+    [ -d /opt/rust/bin ] && PATH=/opt/rust/bin:$PATH
+    [ -d /toolchain/bin ] && PATH=/toolchain/bin:$PATH
+
+    need=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' /src/Cargo.toml)
+    have=$(rustc --version | awk '{print $2}')
+    if [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1)" != "$need" ]; then
+        echo "rustc $have is older than the workspace's $need" >&2
+        exit 1
+    fi
+
+    local args=(--release --locked -p alacritty --no-default-features --features x11,lua)
+    # freetype-sys takes anything older than FreeType 2.12 as missing and builds
+    # its own copy, which cairo and fontconfig would then be handed too. Use the
+    # system's, as VTE does.
+    args+=(--config 'target.x86_64-unknown-linux-gnu.freetype.rustc-link-lib=["freetype"]')
+    if [ -d /vendor ]; then
+        sed 's|^directory = .*|directory = "/vendor"|' /vendor/config.toml >/tmp/vendor.toml
+        args+=(--offline --config /tmp/vendor.toml)
+    fi
+    cd /src
+    CARGO_TARGET_DIR=/cache/target cargo build "${args[@]}"
+
+    local version name stage bin
+    version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' alacritty/Cargo.toml | head -n1)
+    name=alacritty-$version-el8-x86_64
+    stage=/tmp/stage/$name
+    bin=$stage/bin/alacritty
+    rm -rf /tmp/stage
+    install -D -m755 /cache/target/release/alacritty "$bin"
+    strip "$bin"
+    packaging/el8/check "$bin"
+
+    mkdir -p "$stage"/share/{terminfo,applications,doc/alacritty/licenses}
+    mkdir -p "$stage"/share/icons/hicolor/scalable/apps
+    tic -xe alacritty,alacritty-direct -o "$stage/share/terminfo" extra/alacritty.info
+    install -m644 extra/linux/Alacritty.desktop "$stage/share/applications/"
+    install -m644 extra/logo/alacritty-term.svg \
+        "$stage/share/icons/hicolor/scalable/apps/Alacritty.svg"
+    cp -r extra/completions "$stage/share/doc/alacritty/"
+    install -m644 packaging/el8/README.md "$stage/share/doc/alacritty/"
+
+    local page section base
+    for page in extra/man/*.scd; do
+        base=$(basename "$page" .scd)
+        section=${base##*.}
+        mkdir -p "$stage/share/man/man$section"
+        if command -v scdoc >/dev/null; then
+            scdoc <"$page" | gzip -n >"$stage/share/man/man$section/$base.gz"
+        else
+            install -m644 "$page" "$stage/share/man/man$section/"
+        fi
+    done
+
+    local licenses=$stage/share/doc/alacritty/licenses file
+    install -m644 LICENSE-APACHE LICENSE-MIT "$licenses/"
+    # VTE's drawing code is linked in: LGPL 3, which builds on the GPL's text.
+    for file in vtedraw/vte/COPYING.*; do
+        install -m644 "$file" "$licenses/VTE-$(basename "$file")"
+    done
+
+    tar -C /tmp/stage --owner=0 --group=0 -czf "/out/$name.tar.gz" "$name"
+    echo "wrote $name.tar.gz"
+}
+
+if [ "${1:-}" = --inside ]; then
+    inside
+    exit
+fi
+
+base=almalinux:8.10
+rust=rustup
+ca=
+network=
+vendor=
+image_build=1
+out=$repo/dist
+while [ $# -gt 0 ]; do
+    case $1 in
+    --base) base=$2; shift 2 ;;
+    --rust) rust=$2; shift 2 ;;
+    --ca) ca=$(realpath "$2"); shift 2 ;;
+    --network) network=$2; shift 2 ;;
+    --vendor) vendor=$(realpath -m "$2"); shift 2 ;;
+    --no-image) image_build=0; shift ;;
+    --out) out=$(realpath -m "$2"); shift 2 ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+    esac
+done
+
+rust_from=$rust
+toolchain=()
+if [ "$rust" != rustup ] && [ "$rust" != distro ]; then
+    rust_from=host
+    toolchain=(-v "$(realpath "$rust"):/toolchain:ro")
+fi
+
+if [ -n "$vendor" ] && [ ! -f "$vendor/config.toml" ]; then
+    # Needs network and the host's cargo, once.
+    mkdir -p "$vendor"
+    (cd "$repo" && cargo vendor --locked "$vendor" >"$vendor/config.toml")
+fi
+
+image=alacritty-el8-build:$(printf '%s-%s' "$base" "$rust_from" | tr -c 'a-zA-Z0-9_.-' -)
+net=()
+[ -n "$network" ] && net=(--network "$network")
+proxy=()
+for var in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+    if [ -n "${!var:-}" ]; then
+        proxy+=("$var")
+    fi
+done
+
+if [ "$image_build" = 1 ]; then
+    context=$(mktemp -d)
+    trap 'rm -rf "$context"' EXIT
+    cp "$here/Dockerfile" "$context/"
+    if [ -n "$ca" ]; then
+        cp "$ca" "$context/extra-ca.crt"
+    else
+        : >"$context/extra-ca.crt"
+    fi
+    args=(--build-arg "BASE=$base" --build-arg "RUST_FROM=$rust_from")
+    for var in "${proxy[@]}"; do
+        args+=(--build-arg "$var")
+    done
+    docker build "${net[@]}" "${args[@]}" -t "$image" "$context"
+fi
+
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/alacritty-el8
+mkdir -p "$cache/cargo" "$out"
+run=(--rm "${net[@]}" --user "$(id -u):$(id -g)"
+    -e HOME=/tmp -e CARGO_HOME=/cache/cargo -e CARGO_BUILD_JOBS
+    --security-opt label=disable
+    -v "$repo:/src:ro" -v "$cache:/cache" -v "$out:/out" "${toolchain[@]}")
+for var in "${proxy[@]}"; do
+    run+=(-e "$var")
+done
+# Cargo trusts the system store, which has the extra CA from the image build.
+[ -n "$vendor" ] && run+=(-v "$vendor:/vendor:ro")
+docker run "${run[@]}" "$image" /src/packaging/el8/build --inside

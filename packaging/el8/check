@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Will this binary load on EL8? Checks the symbol versions it asks for, and
+# that every symbol it needs is in the libraries it would get.
+#   check BINARY [LIBDIR...]    LIBDIRs are searched before /usr/lib64
+set -euo pipefail
+[ $# -ge 1 ] || { sed -n '4p' "$0" >&2; exit 2; }
+bin=$1
+shift
+dirs=("$@" /usr/lib64 /lib64 /usr/lib/x86_64-linux-gnu)
+status=0
+fail() {
+    echo "FAIL: $*"
+    status=1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+syms() {
+    readelf -W --dyn-syms "$1" | awk '$1 ~ /^[0-9]+:$/ && $8 != ""'
+}
+
+needed() {
+    readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
+}
+
+find_lib() {
+    local dir
+    for dir in "${dirs[@]}"; do
+        [ -e "$dir/$1" ] && { echo "$dir/$1"; return 0; }
+    done
+    return 1
+}
+
+# 1. Versions. These are what EL8's glibc 2.28 and GCC 8 libstdc++ have.
+readelf -W -V "$bin" | grep -oE 'Name: (GLIBC|GLIBCXX|CXXABI)_[0-9.]+' |
+    awk '{print $2}' | sort -u >"$tmp/versions" || true
+for limit in GLIBC_2.28 GLIBCXX_3.4.25 CXXABI_1.3.11; do
+    prefix=${limit%_*}_
+    max=$( (grep "^$prefix" "$tmp/versions" || true) | sed "s/^$prefix//" | sort -V | tail -n1)
+    if [ -z "$max" ]; then
+        echo "no ${prefix%_} versions needed"
+        continue
+    fi
+    echo "newest ${prefix%_} needed: $max (EL8 has ${limit#*_})"
+    top=$(printf '%s\n%s\n' "$max" "${limit#*_}" | sort -V | tail -n1)
+    [ "$top" = "${limit#*_}" ] || fail "$prefix$max is newer than EL8"
+done
+
+# 2. Symbols, against every library that would be loaded.
+needed "$bin" >"$tmp/queue"
+: >"$tmp/seen"
+: >"$tmp/defined"
+while [ -s "$tmp/queue" ]; do
+    lib=$(head -n1 "$tmp/queue")
+    sed -i 1d "$tmp/queue"
+    grep -qxF "$lib" "$tmp/seen" && continue
+    echo "$lib" >>"$tmp/seen"
+    if ! path=$(find_lib "$lib"); then
+        fail "$lib not found"
+        continue
+    fi
+    needed "$path" >>"$tmp/queue"
+    syms "$path" | awk '$7 != "UND" {
+        name = $8; sub(/@@/, "@", name); print name
+        sub(/@.*/, "", name); print name
+    }' >>"$tmp/defined"
+done
+sort -u -o "$tmp/defined" "$tmp/defined"
+syms "$bin" | awk '$7 == "UND" && $5 != "WEAK" { sub(/@@/, "@", $8); print $8 }' |
+    sort -u >"$tmp/wanted"
+comm -23 "$tmp/wanted" "$tmp/defined" >"$tmp/missing"
+if [ -s "$tmp/missing" ]; then
+    fail "undefined symbols which no library provides:"
+    sed 's/^/    /' "$tmp/missing"
+else
+    echo "all $(wc -l <"$tmp/wanted") undefined symbols resolve"
+fi
+
+# A copy of a system library built into the binary would take its place in
+# the other libraries as well.
+if syms "$bin" | awk '$7 != "UND" { print $8 }' |
+    grep -qE '^(FT_Init_FreeType|FcInit|cairo_create|pango_layout_new)(@|$)'; then
+    fail "carries its own copy of FreeType, fontconfig, cairo or Pango"
+fi
+
+# 3. No GPU library may be needed to start.
+if grep -E '^lib(GL|EGL|GLX|GLdispatch|OpenGL)\.' "$tmp/seen"; then
+    fail "linked against a GPU library"
+fi
+
+# 4. What winit opens with dlopen, which the above cannot see.
+for lib in libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXi.so.6 \
+    libxkbcommon.so.0 libxkbcommon-x11.so.0; do
+    find_lib "$lib" >/dev/null || fail "$lib (opened at run time) not found"
+done
+
+[ $status = 0 ] && echo "ok: $bin"
+exit $status
