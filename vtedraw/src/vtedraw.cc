@@ -512,9 +512,13 @@ VtdContext::draw_text(Request const *requests, size_t n, uint32_t attr, Rgb cons
             bool plain = true;
             for (auto l = line->runs; l; l = l->next) {
                 auto const run = static_cast<PangoGlyphItem *>(l->data);
-                plain &= !run->item->analysis.extra_attrs && run->y_offset == 0 &&
-                         run->start_x_offset == 0 && run->end_x_offset == 0 &&
+                plain &= !run->item->analysis.extra_attrs &&
                          can_batch(run->item->analysis.font, run->glyphs);
+#if PANGO_VERSION_CHECK(1, 50, 0)
+                /* Older Pango (EL8 has 1.42) cannot shift runs like this. */
+                plain &= run->y_offset == 0 && run->start_x_offset == 0 &&
+                         run->end_x_offset == 0;
+#endif
             }
             if (!plain) {
                 direct([&] {

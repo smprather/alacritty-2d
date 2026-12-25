@@ -183,7 +183,7 @@ private:
     cairo_scaled_font_t *m_font{nullptr};
     std::vector<cairo_surface_t *> *m_masks{nullptr}; /* owned by the font face */
 
-    unsigned long add_glyph(cairo_surface_t *mask);
+    unsigned long add_glyph(cairo_surface_t *mask, int reach);
 };
 
 } // namespace vtd

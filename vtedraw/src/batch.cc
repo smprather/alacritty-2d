@@ -294,6 +294,7 @@ namespace {
 constexpr VtdColor WHITE{0xffff, 0xffff, 0xffff};
 
 cairo_user_data_key_t s_masks_key;
+cairo_user_data_key_t s_reach_key;
 
 using Masks = std::vector<cairo_surface_t *>;
 
@@ -304,6 +305,17 @@ destroy_masks(void *data)
     for (auto mask : *masks)
         cairo_surface_destroy(mask);
     delete masks;
+}
+
+/* Cairo guesses from the font's extents where a run of glyphs can reach. By
+ * default that is one unit, and 1.15.12 (EL8's) then draws nothing. */
+cairo_status_t
+init_shapes(cairo_scaled_font_t *font, cairo_t *, cairo_font_extents_t *extents)
+{
+    auto const reach = double(reinterpret_cast<intptr_t>(
+        cairo_font_face_get_user_data(cairo_scaled_font_get_font_face(font), &s_reach_key)));
+    *extents = {reach, reach, 2 * reach, reach, 0};
+    return CAIRO_STATUS_SUCCESS;
 }
 
 /* Called by Cairo once per glyph, and again if it evicted it. The mask's
@@ -608,11 +620,14 @@ ShapeCache::clear()
 }
 
 unsigned long
-ShapeCache::add_glyph(cairo_surface_t *mask)
+ShapeCache::add_glyph(cairo_surface_t *mask, int reach)
 {
     if (!m_font) {
         auto face = cairo_user_font_face_create();
         cairo_user_font_face_set_render_glyph_func(face, render_shape);
+        cairo_user_font_face_set_init_func(face, init_shapes);
+        cairo_font_face_set_user_data(face, &s_reach_key,
+                                      reinterpret_cast<void *>(intptr_t(reach)), nullptr);
         auto masks = new Masks;
         if (cairo_font_face_set_user_data(face, &s_masks_key, masks, destroy_masks) !=
             CAIRO_STATUS_SUCCESS) {
@@ -704,7 +719,9 @@ ShapeCache::get(cairo_t *cr, ShapeKey key, int x, int y, int width, int height, 
                     if (antialiased && !same_on_server(cr, c, mask, paint, ox, oy)) {
                         cairo_surface_destroy(mask);
                     } else {
-                        shape.glyph = add_glyph(mask);
+                        /* No shape is further from its cell's corner than this,
+                         * in any cell of this font. */
+                        shape.glyph = add_glyph(mask, 2 * (width + height + margin));
                         shape.kind = Shape::Kind::Glyph;
                     }
                 }
