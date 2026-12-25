@@ -384,7 +384,7 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
     keys[1] = XKeysymToKeycode(dpy, XK_BackSpace);
     for (i = 0; i < samples && !g_stop; i++) {
         int64_t t_inject, t_damage = -1, t_last = -1, t_paint = -1, deadline, collect_until;
-        int paints = 0;
+        int paints = 0, unchanged = 0;
         KeyCode kc = keys[i % 2];
         XEvent ev;
         XImage *before = NULL;
@@ -421,6 +421,7 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
                 if (now)
                     XDestroyImage(now);
                 if (!changed) {
+                    unchanged++;
                     t_last = t;
                     continue;
                 }
@@ -440,8 +441,9 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
             printf("{\"i\":%ld,\"inject_ns\":%lld,\"damage_ns\":null,\"paints\":0}\n", i,
                    (long long)t_inject);
         else
-            printf("{\"i\":%ld,\"inject_ns\":%lld,\"damage_ns\":%lld,\"paints\":%d,\"last_ns\":%lld}\n", i,
-                   (long long)t_inject, (long long)t_damage, paints, (long long)t_paint);
+            printf("{\"i\":%ld,\"inject_ns\":%lld,\"damage_ns\":%lld,\"paints\":%d,\"last_ns\":%lld,"
+                   "\"unchanged\":%d}\n", i, (long long)t_inject, (long long)t_damage, paints,
+                   (long long)t_paint, unchanged);
         if (before)
             XDestroyImage(before);
         sleep_ns(t_inject + (int64_t)interval_ms * 1000000LL - now_ns());

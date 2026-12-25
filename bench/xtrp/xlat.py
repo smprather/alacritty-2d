@@ -150,7 +150,8 @@ def latency(display, window, samples, interval_ms=120, timeout_ms=2000, require_
     `region` (x, y, w, h in window pixels) ignores damage elsewhere; `verify_pixels` then takes the
     first damage after which the region's pixels changed. With `detail`, each sample is
     {"ms", "paints"}: paints > 1 means a separate later paint followed the first damage, so the first
-    damage may not have been the echo (unless verify_pixels proved it was)."""
+    damage may not have been the echo (unless verify_pixels proved it was). "unchanged" counts the
+    damage events before the sample that verify_pixels found had changed nothing."""
     args = ["latency", "--window", window, "--samples", samples,
             "--interval-ms", interval_ms, "--timeout-ms", timeout_ms]
     if require_focus:
@@ -170,5 +171,6 @@ def latency(display, window, samples, interval_ms=120, timeout_ms=2000, require_
     for r in records:
         if "i" in r:
             ms = None if r["damage_ns"] is None else (r["damage_ns"] - r["inject_ns"]) / 1e6
-            out.append({"ms": ms, "paints": r.get("paints", 0)} if detail else ms)
+            out.append({"ms": ms, "paints": r.get("paints", 0), "unchanged": r.get("unchanged", 0)}
+                       if detail else ms)
     return out

@@ -47,6 +47,18 @@ def proc_cpu_s(pid):
     return (int(fields[11]) + int(fields[12])) / _CLK_TCK
 
 
+def proc_rss_mb(pid):
+    """Resident memory of `pid` in MiB, or None."""
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def _percentile(ordered, p):
     """Linear interpolation between closest ranks (numpy's default)."""
     idx = p * (len(ordered) - 1)

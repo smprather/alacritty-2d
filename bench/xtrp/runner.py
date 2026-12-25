@@ -22,7 +22,7 @@ import time
 
 from xtrp import platform, workloads, xlat
 from xtrp.display import WM_NAMES, WindowManager, XServer
-from xtrp.metrics import DamageWatch, proc_cpu_s
+from xtrp.metrics import DamageWatch, proc_cpu_s, proc_rss_mb
 from xtrp.model import SCHEMA, RunKey, load_builds, write_record
 from xtrp.rfb import RfbClient
 from xtrp.terminal import FONTS, Terminal
@@ -56,6 +56,15 @@ PRESETS = collections.OrderedDict((
     # matched. xvnc+x11remote runs through the VNC server too.
     ("compare", [dict(displays=["xvnc", "xvnc+x11remote"], rtts=[0.25], vnc_encodings=["tight"], wms=["none"],
                       sizes=["large"], fonts=["dejavu"], workloads=ALL_WORKLOADS, iterations=2)]),
+    # bench/bakeoff (bench/BAKEOFF.md): compare's workloads and displays, with less bulk output so that
+    # four builds take under 20 minutes.
+    ("bakeoff", [dict(displays=["xvnc", "xvnc+x11remote"], rtts=[0.25], vnc_encodings=["tight"], wms=["none"],
+                      sizes=["large"], fonts=["dejavu"], workloads=ALL_WORKLOADS, iterations=2,
+                      n_bytes=20 * MIB)]),
+    # Every workload once through the proxy and the VNC server: does the machinery work, not how fast.
+    ("bakeoff-smoke", [dict(displays=["xvnc+x11remote"], rtts=[0.25], vnc_encodings=["tight"], wms=["none"],
+                            sizes=["large"], fonts=["dejavu"], workloads=ALL_WORKLOADS, iterations=1,
+                            n_bytes=2 * MIB)]),
 ))
 
 
@@ -301,6 +310,9 @@ def run_one(key, iteration, n_bytes, registry, xs, xlat_info, rfb, proxy, rc, li
             metrics["damage_events"] = dmg["events"]
             metrics["damage_area_px"] = dmg["area_px"]
             metrics["term_cpu_s"] = proc_cpu_s(term.pid) - tcpu0
+            rss = proc_rss_mb(term.pid)
+            if rss is not None:
+                metrics["rss_mb"] = rss
             xcpu1 = _cpu_s(xs.pid)
             if xcpu0 is not None and xcpu1 is not None:
                 metrics["xserver_cpu_s"] = xcpu1 - xcpu0
@@ -357,6 +369,12 @@ def run_preset(preset, builds, out_dir, iterations=None, builds_path=None, wms=N
     """Run every (key, iteration) of `preset` (a name or a list of blocks); return records written.
     `wms` replaces every block's window-manager list (e.g. marco-comp on the host)."""
     registry = load_builds(builds_path)
+    absent = [b for b in builds if registry[b].optional and not os.access(registry[b].exec_path, os.X_OK)]
+    for name in absent:
+        sys.stderr.write("skipped build %s: no binary at %s\n" % (name, registry[name].exec_path))
+    builds = [b for b in builds if b not in absent]
+    if not builds:
+        return 0
     runs = expand(preset, builds, iterations, wms)
     if platform.platform_tag() == "host":
         missing = sorted({k.wm for k, _, _ in runs if not WindowManager.available(k.wm)})

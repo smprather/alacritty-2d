@@ -1,0 +1,12 @@
+#!/bin/sh
+# The bake-off: run every build that exists, interleaved, and write one markdown summary.
+# See bench/BAKEOFF.md.
+#   bench/bakeoff                 xfce-vte084, xfce-vte084-opt, alacritty-cpu (those that are built)
+#   bench/bakeoff --gl            alacritty-gl as well
+#   bench/bakeoff bakeoff-smoke   does it all work? (not for timings)
+#   bench/bakeoff --check-echo    does latency_ms time a visible change in each build?
+#   bench/bakeoff --report DIR    rewrite the summary of an earlier run
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+PYTHONPATH="$root/bench" exec python3 -m xtrp.bakeoff "$@"

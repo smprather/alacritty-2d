@@ -114,7 +114,7 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(r["schema"], 1)
             self.assertEqual(r["platform"]["tag"], platform.platform_tag())
             self.assertIn("vte", r["platform"]["packages"])
-            for m in ("startup_ms", "term_cpu_s", "xserver_cpu_s", "damage_events", "damage_area_px"):
+            for m in ("startup_ms", "term_cpu_s", "xserver_cpu_s", "damage_events", "damage_area_px", "rss_mb"):
                 self.assertIn(m, r["metrics"], (r["key"]["workload"], m))
 
     def test_remote_kinds_measure_vnc_and_x11_traffic(self):

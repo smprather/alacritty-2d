@@ -20,7 +20,8 @@ class Build(object):
     is). `config` is extra configuration text and `reject_log` strings that must not appear in the
     terminal's log at startup; both are for kind "alacritty" only."""
 
-    def __init__(self, name, exec_path, env, kind="xfce4-terminal", config="", reject_log=()):
+    def __init__(self, name, exec_path, env, kind="xfce4-terminal", config="", reject_log=(),
+                 optional=False):
         if kind not in KINDS:
             raise ValueError("build %s: unknown kind %r (want one of %s)" % (name, kind, ", ".join(KINDS)))
         if kind != "alacritty" and (config or reject_log):
@@ -31,6 +32,7 @@ class Build(object):
         self.kind = kind
         self.config = config
         self.reject_log = tuple(reject_log)
+        self.optional = optional          # left out of a run, with a message, when its binary is missing
 
     def __repr__(self):
         return "Build(%r, %r, %r)" % (self.name, self.exec_path, self.env)
@@ -43,7 +45,7 @@ def load_builds(path=None):
         raw = json.load(f)
     return {name: Build(name, _VAR_RE.sub(lambda v: os.environ.get(v.group(1)) or v.group(2), spec["exec"]),
                         spec.get("env", {}), spec.get("kind", "xfce4-terminal"), spec.get("config", ""),
-                        spec.get("reject_log", ())) for name, spec in raw.items()}
+                        spec.get("reject_log", ()), spec.get("optional", False)) for name, spec in raw.items()}
 
 
 RunKey = collections.namedtuple("RunKey", "build display_kind wm rtt_ms vnc_encoding size font variant workload")

@@ -15,6 +15,16 @@
         "exec": "/usr/bin/xfce4-terminal",
         "env": {}
     },
+    "xfce-vte084": {
+        "exec": "${XTRP_VTE084:-/home/claude/work/bake-build/vte084}/bin/xfce4-terminal",
+        "env": {},
+        "optional": true
+    },
+    "xfce-vte084-opt": {
+        "exec": "${XTRP_VTE084OPT:-/home/claude/work/bake-build/vte084opt}/bin/xfce4-terminal",
+        "env": {},
+        "optional": true
+    },
     "alacritty-gl": {
         "kind": "alacritty",
         "exec": "${XTRP_ALACRITTY:-/home/claude/work/vtacritty/target/release/alacritty}",
