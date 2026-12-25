@@ -35,7 +35,7 @@ def plan(reps=2):
     blocks = [
         ("grid", VNC, families, ["tmux-5pane-type", "tmux-5pane-scroll", "tmux-layout-switch", "nvim-lines"], reps),
         ("grid", VNC, some, ["tmux-5pane-load", "tmux-zoom"], reps),
-        ("grid", VNC, others, ["tmux-5pane-scroll", "tmux-layout-switch", "nvim-lines"], reps),
+        ("grid", VNC, others, ["tmux-5pane-scroll", "tmux-layout-switch"], reps),
         ("grid", NX, nx_set, ["tmux-5pane-type", "tmux-5pane-scroll", "tmux-layout-switch"], reps),
         ("pixels", VNC, [f for f in families if f != "cascadia~twin"] + ["cascadia~twin"] + fonts.size_configs(),
          ["tmux-5pane-scroll", "tmux-layout-switch"], 1),

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Font and antialiasing study: bench/font-study [looks|timed|video|report ...] [--out DIR]
+# See bench/fontstudy/__main__.py. Needs nxagent, nxproxy, Xvnc, Xvfb, xauth, ffmpeg, numpy, Pillow,
+# tmux, nvim, and the Alacritty binary ($XTRP_ALACRITTY, default /home/claude/work/bake-build/alacritty-font).
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+ulimit -v 4000000                       # the X servers and everything else started here
+trap 'rm -f /tmp/BENCH_RUNNING' EXIT
+export LANG=C.UTF-8
+PYTHONPATH="$root/bench" python3 -m fontstudy "$@"
