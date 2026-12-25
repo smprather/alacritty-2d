@@ -83,6 +83,10 @@ const ECHO_WINDOW: Duration = Duration::from_millis(16);
 /// The least time between such frames, to bound what flooding output costs.
 const MIN_EARLY_SPACING: Duration = Duration::from_millis(3);
 
+/// Time between frames while output floods the window. Nobody reads 60 frames a second of it,
+/// but the X server and a remote desktop have to process each one. Echoes are still early.
+const BULK_INTERVAL: Duration = Duration::from_millis(33);
+
 /// How soon to first look at the CPU renderer's connection after a frame.
 const CANVAS_DELAY: Duration = Duration::from_millis(2);
 /// The longest wait between looks while the server is merely slow. A frame which was put off
@@ -1576,8 +1580,12 @@ impl Display {
                 .unwrap_or(60_000) as f64;
 
         // Now convert it to micro seconds.
-        let monitor_vblank_interval =
+        let mut monitor_vblank_interval =
             Duration::from_micros((1000. * monitor_vblank_interval) as u64);
+
+        if matches!(&*self.backend, Backend::Cpu(cpu) if cpu.is_bulk()) {
+            monitor_vblank_interval = monitor_vblank_interval.max(BULK_INTERVAL);
+        }
 
         let mut swap_timeout = self.frame_timer.compute_timeout(monitor_vblank_interval);
 

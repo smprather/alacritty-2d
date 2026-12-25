@@ -8,7 +8,7 @@
 
 use std::env;
 use std::ops::{Range, RangeInclusive};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::{Level, debug, error, log_enabled, trace};
 use winit::raw_window_handle::RawWindowHandle;
@@ -33,6 +33,13 @@ const MAX_FRAMES_PENDING: usize = 2;
 const ANCHORED_CHARS: [RangeInclusive<char>; 2] =
     ['\u{1fb95}'..='\u{1fb99}', '\u{1cc40}'..='\u{1cc47}'];
 
+/// Frames in a row which send much of the window, before output counts as bulk.
+const BULK_FRAMES: u32 = 3;
+/// Part of the window which makes a frame count for that: one in this many pixels.
+const BULK_PART: i64 = 20;
+/// Large frames further apart than this aren't a stream of output.
+const BULK_GAP: Duration = Duration::from_millis(100);
+
 /// CPU drawing state of one window.
 pub struct CpuRenderer {
     // The context draws into the canvas, so it must be dropped first.
@@ -56,6 +63,10 @@ pub struct CpuRenderer {
     /// What each unit of the back pixmap shows: the padding around the grid and
     /// the cells. [`UNKNOWN`] units must be repainted.
     shown: Vec<Key>,
+
+    /// Large frames drawn in a row, and when the last one was.
+    large_frames: u32,
+    last_large_frame: Option<Instant>,
 }
 
 /// Everything besides cells which changes the pixels of a frame.
@@ -253,6 +264,8 @@ impl CpuRenderer {
             frame: None,
             look: None,
             shown: Vec::new(),
+            large_frames: 0,
+            last_large_frame: None,
         };
 
         if !renderer.set_font(font, scale_factor) {
@@ -396,6 +409,22 @@ impl CpuRenderer {
     /// Whether the server has kept up well enough to draw another frame.
     pub fn ready(&mut self) -> bool {
         self.canvas.as_mut().is_none_or(|canvas| canvas.frames_pending() < MAX_FRAMES_PENDING)
+    }
+
+    /// Whether output keeps changing much of the window, so that fewer frames would do.
+    pub fn is_bulk(&self) -> bool {
+        self.large_frames >= BULK_FRAMES
+    }
+
+    fn count_large_frame(&mut self, sent: i64, window: i64) {
+        let now = Instant::now();
+        let streak = self.last_large_frame.is_some_and(|last| now - last < BULK_GAP);
+        if sent * BULK_PART < window {
+            self.large_frames = 0;
+        } else {
+            self.large_frames = if streak { self.large_frames.saturating_add(1) } else { 1 };
+            self.last_large_frame = Some(now);
+        }
     }
 
     /// Repaint what was exposed since the last call, between frames.
@@ -584,9 +613,10 @@ impl CpuRenderer {
         }
         self.context.end_batch();
 
+        let sent: i64 = present.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum();
+        self.count_large_frame(sent, i64::from(width) * i64::from(height));
+
         if log_enabled!(Level::Trace) {
-            let sent: i64 =
-                present.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum();
             trace!(
                 "cpu frame: moved {moved} painted {painted} cells, copies {}, presented {sent} \
                  pixels in {} rects, \
