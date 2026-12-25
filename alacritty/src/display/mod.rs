@@ -5,15 +5,14 @@ use std::cmp;
 use std::fmt::{self, Formatter};
 use std::mem::{self, ManuallyDrop};
 use std::num::NonZeroU32;
-use std::ops::Deref;
 use std::time::{Duration, Instant};
 
-use glutin::config::GetGlConfig;
+use glutin::config::{Config as GlutinConfig, GetGlConfig};
 use glutin::context::{NotCurrentContext, PossiblyCurrentContext};
 use glutin::display::GetGlDisplay;
 use glutin::error::ErrorKind;
 use glutin::prelude::*;
-use glutin::surface::{Surface, SwapInterval, WindowSurface};
+use glutin::surface::{Surface, SwapInterval};
 
 use log::{debug, info};
 use parking_lot::MutexGuard;
@@ -37,11 +36,11 @@ use alacritty_terminal::term::{
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor};
 
 use crate::config::UiConfig;
-use crate::config::debug::RendererPreference;
 use crate::config::font::Font;
 use crate::config::window::Dimensions;
 #[cfg(not(windows))]
 use crate::config::window::StartupMode;
+use crate::display::backend::{Backend, GlState};
 use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
 use crate::display::content::{RenderableContent, RenderableCursor};
@@ -52,6 +51,7 @@ use crate::display::meter::Meter;
 use crate::display::window::Window;
 use crate::event::{Event, EventType, Mouse, SearchState};
 use crate::message_bar::{MessageBuffer, MessageType};
+use crate::renderer::cpu::CpuRenderer;
 use crate::renderer::rects::{RenderLine, RenderLines, RenderRect};
 use crate::renderer::{self, GlyphCache, Renderer, platform};
 use crate::scheduler::{Scheduler, TimerId, Topic};
@@ -63,8 +63,9 @@ pub mod cursor;
 pub mod hint;
 pub mod window;
 
+mod backend;
 mod bell;
-mod damage;
+pub mod damage;
 mod meter;
 
 /// Label for the forward terminal search bar.
@@ -338,7 +339,7 @@ impl DisplayUpdate {
     }
 }
 
-/// The display wraps a window, font rasterizer, and GPU renderer.
+/// The display wraps a window, font rasterizer, and renderer.
 pub struct Display {
     pub window: Window,
 
@@ -388,36 +389,39 @@ pub struct Display {
     // Mouse point position when highlighting hints.
     hint_mouse_point: Option<Point>,
 
-    renderer: ManuallyDrop<Renderer>,
-    renderer_preference: Option<RendererPreference>,
+    backend: ManuallyDrop<Backend>,
 
-    surface: ManuallyDrop<Surface<WindowSurface>>,
-
-    context: ManuallyDrop<PossiblyCurrentContext>,
-
-    glyph_cache: GlyphCache,
     meter: Meter,
 }
 
 impl Display {
     pub fn new(
         window: Window,
-        gl_context: NotCurrentContext,
+        gl_context: Option<NotCurrentContext>,
         config: &UiConfig,
         _tabbed: bool,
     ) -> Result<Display, Error> {
         let raw_window_handle = window.raw_window_handle();
 
         let scale_factor = window.scale_factor as f32;
-        let rasterizer = Rasterizer::new()?;
 
         let font_size = config.font.size().scale(scale_factor);
         debug!("Loading \"{}\" font", &config.font.normal().family);
         let font = config.font.clone().with_size(font_size);
-        let mut glyph_cache = GlyphCache::new(rasterizer, &font)?;
 
-        let metrics = glyph_cache.font_metrics();
-        let (cell_width, cell_height) = compute_cell_size(config, &metrics);
+        // Cell metrics are needed before there is anything to draw into.
+        let (fonts, (cell_width, cell_height)) = match gl_context {
+            Some(gl_context) => {
+                let glyph_cache = GlyphCache::new(Rasterizer::new()?, &font)?;
+                let cell_size = compute_cell_size(config, &glyph_cache.font_metrics());
+                (FontSetup::Gl(gl_context, Box::new(glyph_cache)), cell_size)
+            },
+            None => {
+                let cpu = CpuRenderer::new(&font, window.scale_factor)?;
+                let cell_size = cpu.cell_size();
+                (FontSetup::Cpu(Box::new(cpu)), cell_size)
+            },
+        };
 
         // Resize the window to account for the user configured size.
         if let Some(dimensions) = config.window.dimensions() {
@@ -425,24 +429,41 @@ impl Display {
             window.request_inner_size(size);
         }
 
-        // Create the GL surface to draw into.
-        let surface = platform::create_gl_surface(
-            &gl_context,
-            window.inner_size(),
-            window.raw_window_handle(),
-        )?;
+        let mut backend = match fonts {
+            FontSetup::Gl(gl_context, mut glyph_cache) => {
+                // Create the GL surface to draw into.
+                let surface = platform::create_gl_surface(
+                    &gl_context,
+                    window.inner_size(),
+                    window.raw_window_handle(),
+                )?;
 
-        // Make the context current.
-        let context = gl_context.make_current(&surface)?;
+                // Make the context current.
+                let context = gl_context.make_current(&surface)?;
 
-        // Create renderer.
-        let mut renderer = Renderer::new(&context, config.debug.renderer)?;
+                // Create renderer.
+                let mut renderer = Renderer::new(&context, config.debug.renderer)?;
 
-        // Load font common glyphs to accelerate rendering.
-        debug!("Filling glyph cache with common glyphs");
-        renderer.with_loader(|mut api| {
-            glyph_cache.reset_glyph_cache(&mut api);
-        });
+                // Load font common glyphs to accelerate rendering.
+                debug!("Filling glyph cache with common glyphs");
+                renderer.with_loader(|mut api| {
+                    glyph_cache.reset_glyph_cache(&mut api);
+                });
+
+                Backend::Gl(GlState::new(
+                    renderer,
+                    config.debug.renderer,
+                    context,
+                    surface,
+                    *glyph_cache,
+                ))
+            },
+            FontSetup::Cpu(mut cpu) => {
+                let size = window.inner_size();
+                cpu.attach(raw_window_handle, size.width, size.height)?;
+                Backend::Cpu(cpu)
+            },
+        };
 
         let padding = config.window.padding(window.scale_factor as f32);
         let viewport_size = window.inner_size();
@@ -462,24 +483,26 @@ impl Display {
         info!("Padding: {} x {}", size_info.padding_x(), size_info.padding_y());
         info!("Width: {}, Height: {}", size_info.width(), size_info.height());
 
-        // Update OpenGL projection.
-        renderer.resize(&size_info);
-
-        // Clear screen.
-        let background_color = config.colors.primary.background;
-        renderer.clear(background_color, config.window_opacity());
-
         // Disable shadows for transparent windows on macOS.
         #[cfg(target_os = "macos")]
         window.set_has_shadow(config.window_opacity() >= 1.0);
 
         let is_wayland = matches!(raw_window_handle, RawWindowHandle::Wayland(_));
 
-        // On Wayland we can safely ignore this call, since the window isn't visible until you
-        // actually draw something into it and commit those changes.
-        if !is_wayland {
-            surface.swap_buffers(&context).expect("failed to swap buffers.");
-            renderer.finish();
+        if let Backend::Gl(gl) = &mut backend {
+            // Update OpenGL projection.
+            gl.renderer.resize(&size_info);
+
+            // Clear screen.
+            let background_color = config.colors.primary.background;
+            gl.renderer.clear(background_color, config.window_opacity());
+
+            // On Wayland we can safely ignore this call, since the window isn't visible until you
+            // actually draw something into it and commit those changes.
+            if !is_wayland {
+                gl.surface.swap_buffers(&gl.context).expect("failed to swap buffers.");
+                gl.renderer.finish();
+            }
         }
 
         // Set resize increments for the newly created window.
@@ -510,21 +533,19 @@ impl Display {
         damage_tracker.debug = config.debug.highlight_damage;
 
         // Disable vsync.
-        if let Err(err) = surface.set_swap_interval(&context, SwapInterval::DontWait) {
-            info!("Failed to disable vsync: {err}");
+        if let Backend::Gl(gl) = &backend {
+            if let Err(err) = gl.surface.set_swap_interval(&gl.context, SwapInterval::DontWait) {
+                info!("Failed to disable vsync: {err}");
+            }
         }
 
         Ok(Self {
-            context: ManuallyDrop::new(context),
+            backend: ManuallyDrop::new(backend),
             visual_bell: VisualBell::from(&config.bell),
-            renderer: ManuallyDrop::new(renderer),
-            renderer_preference: config.debug.renderer,
-            surface: ManuallyDrop::new(surface),
             colors: List::from(&config.colors),
             frame_timer: FrameTimer::new(),
             raw_window_handle,
             damage_tracker,
-            glyph_cache,
             hint_state,
             size_info,
             font_size,
@@ -542,25 +563,32 @@ impl Display {
         })
     }
 
-    #[inline]
-    pub fn gl_context(&self) -> &PossiblyCurrentContext {
-        &self.context
+    /// GL config of this window, `None` with the CPU renderer.
+    pub fn gl_config(&self) -> Option<GlutinConfig> {
+        match &*self.backend {
+            Backend::Gl(gl) => Some(gl.context.config()),
+            Backend::Cpu(_) => None,
+        }
     }
 
     pub fn make_not_current(&mut self) {
-        if self.context.is_current() {
-            self.context.make_not_current_in_place().expect("failed to disable context");
+        if let Backend::Gl(gl) = &mut *self.backend {
+            if gl.context.is_current() {
+                gl.context.make_not_current_in_place().expect("failed to disable context");
+            }
         }
     }
 
     pub fn make_current(&mut self) {
-        let is_current = self.context.is_current();
+        let Backend::Gl(gl) = &mut *self.backend else { return };
+
+        let is_current = gl.context.is_current();
 
         // Attempt to make the context current if it's not.
         let context_loss = if is_current {
-            self.renderer.was_context_reset()
+            gl.renderer.was_context_reset()
         } else {
-            match self.context.make_current(&self.surface) {
+            match gl.context.make_current(&gl.surface) {
                 Err(err) if err.error_kind() == ErrorKind::ContextLost => {
                     info!("Context lost for window {:?}", self.window.id());
                     true
@@ -573,40 +601,42 @@ impl Display {
             return;
         }
 
-        let gl_display = self.context.display();
-        let gl_config = self.context.config();
+        let gl_display = gl.context.display();
+        let gl_config = gl.context.config();
         let raw_window_handle = Some(self.window.raw_window_handle());
         let context = platform::create_gl_context(&gl_display, &gl_config, raw_window_handle)
             .expect("failed to recreate context.");
 
         // Drop the old context and renderer.
         unsafe {
-            ManuallyDrop::drop(&mut self.renderer);
-            ManuallyDrop::drop(&mut self.context);
+            ManuallyDrop::drop(&mut gl.renderer);
+            ManuallyDrop::drop(&mut gl.context);
         }
 
         // Activate new context.
         let context = context.treat_as_possibly_current();
-        self.context = ManuallyDrop::new(context);
-        self.context.make_current(&self.surface).expect("failed to reativate context after reset.");
+        gl.context = ManuallyDrop::new(context);
+        gl.context.make_current(&gl.surface).expect("failed to reativate context after reset.");
 
         // Recreate renderer.
-        let renderer = Renderer::new(&self.context, self.renderer_preference)
+        let renderer = Renderer::new(&gl.context, gl.renderer_preference)
             .expect("failed to recreate renderer after reset");
-        self.renderer = ManuallyDrop::new(renderer);
+        gl.renderer = ManuallyDrop::new(renderer);
 
         // Resize the renderer.
-        self.renderer.resize(&self.size_info);
+        gl.renderer.resize(&self.size_info);
 
-        self.reset_glyph_cache();
+        gl.reset_glyph_cache();
         self.damage_tracker.frame().mark_fully_damaged();
 
         debug!("Recovered window {:?} from gpu reset", self.window.id());
     }
 
     fn swap_buffers(&self) {
+        let Backend::Gl(gl) = &*self.backend else { return };
+
         #[allow(clippy::single_match)]
-        let res = match (self.surface.deref(), &self.context.deref()) {
+        let res = match (&*gl.surface, &*gl.context) {
             #[cfg(not(any(target_os = "macos", windows)))]
             (Surface::Egl(surface), PossiblyCurrentContext::Egl(context))
                 if matches!(self.raw_window_handle, RawWindowHandle::Wayland(_))
@@ -622,26 +652,23 @@ impl Display {
         }
     }
 
-    /// Update font size and cell dimensions.
-    ///
-    /// This will return a tuple of the cell width and height.
-    fn update_font_size(
-        glyph_cache: &mut GlyphCache,
-        config: &UiConfig,
-        font: &Font,
-    ) -> (f32, f32) {
-        let _ = glyph_cache.update_font_size(font);
+    /// Show the frame which was just drawn.
+    fn present(&mut self) {
+        if let Backend::Cpu(cpu) = &mut *self.backend {
+            cpu.present(&self.size_info, self.damage_tracker.frame());
+            return;
+        }
 
-        // Compute new cell sizes.
-        compute_cell_size(config, &glyph_cache.font_metrics())
-    }
+        self.swap_buffers();
 
-    /// Reset glyph cache.
-    fn reset_glyph_cache(&mut self) {
-        let cache = &mut self.glyph_cache;
-        self.renderer.with_loader(|mut api| {
-            cache.reset_glyph_cache(&mut api);
-        });
+        if matches!(self.raw_window_handle, RawWindowHandle::Xcb(_) | RawWindowHandle::Xlib(_)) {
+            // On X11 `swap_buffers` does not block for vsync. However the next OpenGl command
+            // will block to synchronize (this is `glClear` in Alacritty), which causes a
+            // permanent one frame delay.
+            if let Backend::Gl(gl) = &*self.backend {
+                gl.renderer.finish();
+            }
+        }
     }
 
     // XXX: this function must not call to any `OpenGL` related tasks. Renderer updates are
@@ -670,7 +697,8 @@ impl Display {
 
         // Update font size and cell dimensions.
         if let Some(font) = pending_update.font() {
-            let cell_dimensions = Self::update_font_size(&mut self.glyph_cache, config, font);
+            let scale_factor = self.window.scale_factor;
+            let cell_dimensions = self.backend.update_font_size(config, font, scale_factor);
             cell_width = cell_dimensions.0;
             cell_height = cell_dimensions.1;
 
@@ -751,17 +779,26 @@ impl Display {
         if renderer_update.resize {
             let width = NonZeroU32::new(self.size_info.width() as u32).unwrap();
             let height = NonZeroU32::new(self.size_info.height() as u32).unwrap();
-            self.surface.resize(&self.context, width, height);
+            match &mut *self.backend {
+                Backend::Gl(gl) => gl.surface.resize(&gl.context, width, height),
+                Backend::Cpu(cpu) => cpu.resize(width.get(), height.get()),
+            }
         }
 
         // Ensure we're modifying the correct OpenGL context.
         self.make_current();
 
-        if renderer_update.clear_font_cache {
-            self.reset_glyph_cache();
-        }
+        match &mut *self.backend {
+            Backend::Gl(gl) => {
+                if renderer_update.clear_font_cache {
+                    gl.reset_glyph_cache();
+                }
 
-        self.renderer.resize(&self.size_info);
+                gl.renderer.resize(&self.size_info);
+            },
+            // Padding, cell size or cursor thickness changed, so nothing on screen is valid.
+            Backend::Cpu(cpu) => cpu.invalidate(),
+        }
 
         info!("Padding: {} x {}", self.size_info.padding_x(), self.size_info.padding_y());
         info!("Width: {}, Height: {}", self.size_info.width(), self.size_info.height());
@@ -794,7 +831,7 @@ impl Display {
 
         let cursor_point = terminal.grid().cursor.point;
         let total_lines = terminal.grid().total_lines();
-        let metrics = self.glyph_cache.font_metrics();
+        let metrics = self.backend.font_metrics();
         let size_info = self.size_info;
 
         let vi_mode = terminal.mode().contains(TermMode::VI);
@@ -835,7 +872,14 @@ impl Display {
         // Make sure this window's OpenGL context is active.
         self.make_current();
 
-        self.renderer.clear(background_color, config.window_opacity());
+        // The CPU renderer keeps its last frame, so it only clears what it repaints.
+        let is_cpu = match &*self.backend {
+            Backend::Gl(gl) => {
+                gl.renderer.clear(background_color, config.window_opacity());
+                false
+            },
+            Backend::Cpu(_) => true,
+        };
         let mut lines = RenderLines::new();
 
         // Optimize loop hint comparator.
@@ -848,9 +892,10 @@ impl Display {
 
             // Ensure macOS hasn't reset our viewport.
             #[cfg(target_os = "macos")]
-            self.renderer.set_viewport(&size_info);
+            if let Backend::Gl(gl) = &*self.backend {
+                gl.renderer.set_viewport(&size_info);
+            }
 
-            let glyph_cache = &mut self.glyph_cache;
             let highlighted_hint = &self.highlighted_hint;
             let vi_highlighted_hint = &self.vi_highlighted_hint;
             let damage_tracker = &mut self.damage_tracker;
@@ -870,12 +915,32 @@ impl Display {
                     }
                 }
 
-                // Update underline/strikeout.
-                lines.update(&cell);
+                // Update underline/strikeout. The CPU renderer draws them with the text.
+                if !is_cpu {
+                    lines.update(&cell);
+                }
 
                 cell
             });
-            self.renderer.draw_cells(&size_info, glyph_cache, cells);
+            match &mut *self.backend {
+                Backend::Gl(gl) => gl.renderer.draw_cells(&size_info, &mut gl.glyph_cache, cells),
+                Backend::Cpu(cpu) => {
+                    let cells: Vec<_> = cells.collect();
+
+                    // Damage highlights of the last frame must be erased.
+                    if damage_tracker.debug {
+                        cpu.invalidate();
+                    }
+
+                    cpu.draw_grid(
+                        &size_info,
+                        damage_tracker.frame(),
+                        &cells,
+                        background_color,
+                        config.window_opacity(),
+                    );
+                },
+            }
         }
 
         let mut rects = lines.rects(&metrics, &size_info);
@@ -987,25 +1052,17 @@ impl Display {
             self.damage_tracker.frame().add_viewport_rect(&size_info, x, y as i32, width, height);
 
             // Draw rectangles.
-            self.renderer.draw_rects(&size_info, &metrics, rects);
+            self.backend.draw_rects(&size_info, &metrics, rects);
 
             // Relay messages to the user.
-            let glyph_cache = &mut self.glyph_cache;
             let fg = config.colors.primary.background;
             for (i, message_text) in text.iter().enumerate() {
                 let point = Point::new(start_line + i, Column(0));
-                self.renderer.draw_string(
-                    point,
-                    fg,
-                    bg,
-                    message_text.chars(),
-                    &size_info,
-                    glyph_cache,
-                );
+                self.backend.draw_string(point, fg, bg, message_text.chars(), &size_info);
             }
         } else {
             // Draw rectangles.
-            self.renderer.draw_rects(&size_info, &metrics, rects);
+            self.backend.draw_rects(&size_info, &metrics, rects);
         }
 
         self.draw_render_timer(config);
@@ -1024,18 +1081,11 @@ impl Display {
             let damage = self.damage_tracker.shape_frame_damage(self.size_info.into());
             let mut rects = Vec::with_capacity(damage.len());
             self.highlight_damage(&mut rects);
-            self.renderer.draw_rects(&self.size_info, &metrics, rects);
+            self.backend.draw_rects(&self.size_info, &metrics, rects);
         }
 
         // Clearing debug highlights from the previous frame requires full redraw.
-        self.swap_buffers();
-
-        if matches!(self.raw_window_handle, RawWindowHandle::Xcb(_) | RawWindowHandle::Xlib(_)) {
-            // On X11 `swap_buffers` does not block for vsync. However the next OpenGl command
-            // will block to synchronize (this is `glClear` in Alacritty), which causes a
-            // permanent one frame delay.
-            self.renderer.finish();
-        }
+        self.present();
 
         // XXX: Request the new frame after swapping buffers, so the
         // time to finish OpenGL operations is accounted for in the timeout.
@@ -1167,17 +1217,9 @@ impl Display {
         let start = Point::new(point.line, Column(start));
         let end = Point::new(point.line, Column(end - 1));
 
-        let glyph_cache = &mut self.glyph_cache;
-        let metrics = glyph_cache.font_metrics();
+        let metrics = self.backend.font_metrics();
 
-        self.renderer.draw_string(
-            start,
-            fg,
-            bg,
-            visible_text.chars(),
-            &self.size_info,
-            glyph_cache,
-        );
+        self.backend.draw_string(start, fg, bg, visible_text.chars(), &self.size_info);
 
         // Damage preedit inside the terminal viewport.
         if point.line < self.size_info.screen_lines() {
@@ -1299,7 +1341,7 @@ impl Display {
             // Damage the uri preview for the next frame as well.
             self.damage_tracker.next_frame().damage_line(damage);
 
-            self.renderer.draw_string(point, fg, bg, uri, &self.size_info, &mut self.glyph_cache);
+            self.backend.draw_string(point, fg, bg, uri, &self.size_info);
         }
     }
 
@@ -1315,14 +1357,7 @@ impl Display {
         let fg = config.colors.footer_bar_foreground();
         let bg = config.colors.footer_bar_background();
 
-        self.renderer.draw_string(
-            point,
-            fg,
-            bg,
-            text.chars(),
-            &self.size_info,
-            &mut self.glyph_cache,
-        );
+        self.backend.draw_string(point, fg, bg, text.chars(), &self.size_info);
     }
 
     /// Draw render timer.
@@ -1342,8 +1377,7 @@ impl Display {
         self.damage_tracker.frame().damage_line(damage);
         self.damage_tracker.next_frame().damage_line(damage);
 
-        let glyph_cache = &mut self.glyph_cache;
-        self.renderer.draw_string(point, fg, bg, timing.chars(), &self.size_info, glyph_cache);
+        self.backend.draw_string(point, fg, bg, timing.chars(), &self.size_info);
     }
 
     /// Draw an indicator for the position of a line in history.
@@ -1371,8 +1405,7 @@ impl Display {
 
         // Do not render anything if it would obscure the vi mode cursor.
         if obstructed_column.is_none_or(|obstructed_column| obstructed_column < column) {
-            let glyph_cache = &mut self.glyph_cache;
-            self.renderer.draw_string(point, fg, bg, text.chars(), &self.size_info, glyph_cache);
+            self.backend.draw_string(point, fg, bg, text.chars(), &self.size_info);
         }
     }
 
@@ -1463,12 +1496,17 @@ impl Drop for Display {
         // Switch OpenGL context before dropping, otherwise objects (like programs) from other
         // contexts might be deleted when dropping renderer.
         self.make_current();
+        // The backend must go before the window it draws into.
         unsafe {
-            ManuallyDrop::drop(&mut self.renderer);
-            ManuallyDrop::drop(&mut self.context);
-            ManuallyDrop::drop(&mut self.surface);
+            ManuallyDrop::drop(&mut self.backend);
         }
     }
+}
+
+/// Fonts loaded for one of the renderers, before its drawing target exists.
+enum FontSetup {
+    Gl(NotCurrentContext, Box<GlyphCache>),
+    Cpu(Box<CpuRenderer>),
 }
 
 /// Input method state.

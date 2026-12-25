@@ -18,7 +18,7 @@ use log::info;
 use serde_json as json;
 use winit::event::{Event as WinitEvent, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::raw_window_handle::HasDisplayHandle;
+use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::WindowId;
 
 use alacritty_terminal::event::Event as TerminalEvent;
@@ -33,6 +33,7 @@ use alacritty_terminal::tty;
 use crate::cli::{ParsedOptions, WindowOptions};
 use crate::clipboard::Clipboard;
 use crate::config::UiConfig;
+use crate::config::debug::RendererPreference;
 use crate::display::Display;
 use crate::display::window::Window;
 use crate::event::{
@@ -82,6 +83,25 @@ impl WindowContext {
         let mut identity = config.window.identity.clone();
         options.window_identity.override_identity_config(&mut identity);
 
+        // The CPU renderer must not touch any OpenGL library, so skip all of the setup below.
+        if config.debug.renderer == Some(RendererPreference::Cpu) {
+            if matches!(raw_display_handle, RawDisplayHandle::Wayland(_)) {
+                return Err("the CPU renderer needs X11; set DISPLAY to use XWayland".into());
+            }
+
+            let window = Window::new(
+                event_loop,
+                &config,
+                &identity,
+                &mut options,
+                #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
+                None,
+            )?;
+            let display = Display::new(window, None, &config, false)?;
+
+            return Self::new(display, config, options, proxy);
+        }
+
         // Windows has different order of GL platform initialization compared to any other platform;
         // it requires the window first.
         #[cfg(windows)]
@@ -113,22 +133,20 @@ impl WindowContext {
         let gl_context =
             renderer::platform::create_gl_context(&gl_display, &gl_config, raw_window_handle)?;
 
-        let display = Display::new(window, gl_context, &config, false)?;
+        let display = Display::new(window, Some(gl_context), &config, false)?;
 
         Self::new(display, config, options, proxy)
     }
 
     /// Create additional context with the graphics platform other windows are using.
     pub fn additional(
-        gl_config: &GlutinConfig,
+        gl_config: Option<&GlutinConfig>,
         event_loop: &ActiveEventLoop,
         proxy: EventLoopProxy<Event>,
         config: Rc<UiConfig>,
         mut options: WindowOptions,
         config_overrides: ParsedOptions,
     ) -> Result<Self, Box<dyn Error>> {
-        let gl_display = gl_config.display();
-
         let mut identity = config.window.identity.clone();
         options.window_identity.override_identity_config(&mut identity);
 
@@ -145,13 +163,20 @@ impl WindowContext {
             &identity,
             &mut options,
             #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
-            gl_config.x11_visual(),
+            gl_config.and_then(|gl_config| gl_config.x11_visual()),
         )?;
 
         // Create context.
         let raw_window_handle = window.raw_window_handle();
-        let gl_context =
-            renderer::platform::create_gl_context(&gl_display, gl_config, Some(raw_window_handle))?;
+        let gl_context = gl_config
+            .map(|gl_config| {
+                renderer::platform::create_gl_context(
+                    &gl_config.display(),
+                    gl_config,
+                    Some(raw_window_handle),
+                )
+            })
+            .transpose()?;
 
         let display = Display::new(window, gl_context, &config, tabbed)?;
 

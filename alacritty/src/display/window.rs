@@ -43,6 +43,7 @@ use alacritty_terminal::index::Point;
 
 use crate::cli::WindowOptions;
 use crate::config::UiConfig;
+use crate::config::debug::RendererPreference;
 use crate::config::window::{Decorations, Identity, WindowConfig};
 use crate::display::SizeInfo;
 
@@ -177,7 +178,12 @@ impl Window {
             .with_title(&identity.title)
             .with_theme(config.window.theme())
             .with_visible(false)
-            .with_transparent(true)
+            // An opaque CPU window can use the screen's own visual, which remote desktops
+            // handle better than a 32 bit one.
+            .with_transparent(
+                config.debug.renderer != Some(RendererPreference::Cpu)
+                    || config.window_opacity() < 1.,
+            )
             .with_blur(config.window.blur)
             .with_maximized(config.window.maximized())
             .with_fullscreen(config.window.fullscreen())

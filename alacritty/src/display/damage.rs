@@ -147,6 +147,23 @@ pub struct FrameDamage {
 }
 
 impl FrameDamage {
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Damage bounds of every viewport line, damaged or not.
+    #[inline]
+    pub fn lines(&self) -> &[LineDamageBounds] {
+        &self.lines
+    }
+
+    /// Damaged rectangles outside of the grid, in [`Rect`] coordinates.
+    #[inline]
+    pub fn rects(&self) -> &[Rect] {
+        &self.rects
+    }
+
     /// Damage line for the given frame.
     #[inline]
     pub fn damage_line(&mut self, damage: LineDamageBounds) {
