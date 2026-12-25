@@ -81,13 +81,15 @@ class BuildsTest(TempTest):
 
     def test_presets_cover_every_workload_and_both_displays_an_even_number_of_times(self):
         runs = runner.expand("bakeoff", ["a", "b", "c", "d"])
-        self.assertEqual(len(runs), 12 * 2 * 2 * 4)
-        self.assertEqual([k.workload for k, _, _ in runs[:20:4]], runner.PANE_WORKLOADS)
+        self.assertEqual(len(runs), 13 * 2 * 2 * 4)
+        self.assertEqual([k.workload for k, _, _ in runs[:24:4]], runner.PANE_WORKLOADS)
+        self.assertEqual(runner.PANE_WORKLOADS.index("tmux-zoom"),
+                         runner.PANE_WORKLOADS.index("tmux-layout-switch") + 1)
         self.assertEqual({k.display_kind for k, _, _ in runs}, {"xvnc", "xvnc+x11remote"})
         self.assertEqual([k.build for k, _, _ in runs[:4]], ["a", "b", "c", "d"])
         second = [k.build for k, it, _ in runs if it == 1][:4]
         self.assertEqual(second, ["d", "c", "b", "a"])
-        self.assertEqual(len(runner.expand("bakeoff-smoke", ["a"])), 12)
+        self.assertEqual(len(runner.expand("bakeoff-smoke", ["a"])), 13)
 
     def test_resident_memory_of_a_process(self):
         self.assertGreater(proc_rss_mb(os.getpid()), 1)
@@ -173,13 +175,56 @@ class SummaryTest(unittest.TestCase):
         found = [ln.split()[1] for ln in table.splitlines() if ln.startswith(("| tmux", "| shell", "| bulk"))]
         self.assertEqual(found, ["tmux-5pane-type", "tmux-border-drag", "shell-echo", "bulk-ascii"])
 
-    def test_busy(self):
-        quiet = {"busy": 0.02, "loadavg": [0.2, 0.2, 0.2], "cpus": 2}
+    def test_busy_is_cpu_use_not_the_load_average_left_from_before(self):
+        quiet = {"busy": 0.02, "loadavg": [2.5, 0.2, 0.2], "cpus": 2}
         self.assertFalse(bakeoff.is_busy(quiet))
         self.assertTrue(bakeoff.is_busy(dict(quiet, busy=0.4)))
-        loaded = dict(quiet, loadavg=[2.5, 0.2, 0.2])
-        self.assertTrue(bakeoff.is_busy(loaded))
-        self.assertFalse(bakeoff.is_busy(loaded, check_loadavg=False))
+
+    def test_zoom_and_unzoom_are_reported_apart(self):
+        metrics = {"term_cpu_s": 9.0, "xserver_cpu_s": 9.0, "vnc_bytes": 999}
+        for action, base in (("zoom", 10.0), ("unzoom", 50.0)):
+            for i, name in enumerate(("latency_ms", "complete_ms", "term_cpu_ms", "xserver_cpu_ms",
+                                      "vnc_bytes", "x11_bytes")):
+                metrics["%s_%s" % (action, name)] = [base + i] * 9 + [base * 3]
+        text = bakeoff.render_summary([rec("a", metrics, workload="tmux-zoom")], ["a"], {"preset": "bakeoff"})
+        head = text[text.index("### Many panes"):text.index("### ZOOM first damage")]
+        for line in ("ZOOM first damage, median (ms) | 10 |", "ZOOM screen complete, median (ms) | 11 |",
+                     "UNZOOM screen complete, median (ms) | 51 |", "UNZOOM terminal CPU per toggle, median (ms) | 52 |",
+                     "ZOOM X server CPU per toggle, median (ms) | 13 |", "UNZOOM VNC bytes per toggle, median | 54 |",
+                     "ZOOM X11 bytes per toggle, median | 15 |"):
+            self.assertIn("| tmux-zoom: " + line, head)
+        self.assertIn("ZOOM first damage, p90 (ms) |", head)
+        self.assertNotIn("### Terminal CPU (s)", text)          # the two added up
+        self.assertNotIn("### VNC bytes\n", text)
+
+
+class OptionsTest(TempTest):
+
+    def run_main(self, *argv):
+        with mock.patch.object(bakeoff, "available", lambda registry, names: (list(names), [])), \
+                mock.patch.object(bakeoff, "machine_load", lambda: {"busy": 0.0, "loadavg": [0, 0, 0], "cpus": 2}), \
+                mock.patch.object(runner, "run_preset") as run, mock.patch.object(bakeoff, "_say"):
+            bakeoff.main(list(argv) + ["--out", self.path("out")])
+        return run.call_args
+
+    def test_workload_and_build_narrow_a_run(self):
+        args, _ = self.run_main("--workload", "tmux-zoom", "--workload", "tmux-bulk-split",
+                                "--build", "alacritty-cpu")
+        preset, builds = args[0], args[1]
+        self.assertEqual(builds, ["alacritty-cpu"])
+        self.assertEqual({k.workload for k, _, _ in runner.expand(preset, builds)},
+                         {"tmux-zoom", "tmux-bulk-split"})
+        self.assertEqual({k.display_kind for k, _, _ in runner.expand(preset, builds)},
+                         {"xvnc", "xvnc+x11remote"})
+
+    def test_without_them_the_preset_and_the_usual_builds(self):
+        args, _ = self.run_main()
+        self.assertEqual(args[:2], ("bakeoff", list(bakeoff.BUILDS)))
+
+    def test_unknown_names_are_refused(self):
+        for option in ("--workload", "--build"):
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.run_main(option, "nope")
 
 
 class BuildScriptTest(TempTest):

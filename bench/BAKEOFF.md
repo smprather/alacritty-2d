@@ -9,10 +9,17 @@ Native, on the Ubuntu host.
     bench/bakeoff bakeoff-smoke                  # does everything work? not for timings
     bench/bakeoff --check-echo                   # does latency_ms time a visible change?
     bench/bakeoff --iterations 4                 # more runs, when a row is close
+    bench/bakeoff --workload tmux-zoom           # only this workload (repeatable)
+    bench/bakeoff --build alacritty-cpu          # only this build (repeatable)
     bench/bakeoff --report results/raw/<run>     # rewrite a summary
 
+`--workload` keeps the preset's displays and iterations and runs only the named workloads, which
+may be any in `workloads.py`. `--build` replaces the list of builds with the named ones, from
+`builds.json`.
+
 Run it on an idle machine. It warns, on screen and at the top of the summary, when other processes
-use more than 10% of the CPUs or the load average is above 1. The summary is
+use more than 10% of the CPUs, measured for 3 seconds before and after the run. The load average is
+printed but not judged, as it still counts work that has ended. The summary is
 `results/raw/<time>-bakeoff/bakeoff.md`.
 
 ## What is built
@@ -42,6 +49,7 @@ a window of 190x55 whatever the terminal's grid, so tmux sends every terminal th
 | **tmux-5pane-load** | the same, the narrow pane flooded with compiler output at 2000 lines a second | `latency_ms`, CPU, bytes |
 | **tmux-5pane-scroll** | `less` paging one line per key in one pane while two logs tick | `latency_ms`, `complete_ms`, CPU, bytes |
 | **tmux-layout-switch** | six full panes; each key selects the next of main-vertical, main-horizontal, tiled, even-horizontal and two custom layouts | `complete_ms`, CPU, bytes |
+| **tmux-zoom** | six panes of full-screen programs; prefix z zooms and unzooms the narrowest and the largest | ZOOM and UNZOOM `complete_ms`, CPU, bytes |
 | **tmux-border-drag** | a real mouse drag (XTEST) of a pane border, mouse mode on: 20 cells at 60 moves a second, six times | `drag_lag_ms`, CPU, bytes |
 
 The drag is checked: the run fails unless tmux's pane width changed by exactly 20 cells. Its panes
@@ -49,11 +57,49 @@ hold static text. A program that redraws on a resize would add tmux's own delay 
 new size back for up to 250 ms) to every terminal alike. Redraws are also paced by tmux during a
 drag, so compare terminals with each other and do not read the lag as the terminal's alone.
 
+### tmux-zoom
+
+The keys are those a user types: C-b, then z, sent with XTEST to the terminal's window and handled
+by tmux's own binding (`resize-pane -Z`). C-b is sent 30 ms ahead and not timed; times start at z.
+The layout has two wide panes on the left, three in the middle and a 22-column side pane. In turn
+the side pane, the large top left pane, the side pane and the large pane are selected and zoomed and
+unzoomed 5 times each: 20 zooms and 20 unzooms a run, 600 ms apart.
+
+Each pane runs a small program that draws for its pty's size (a header naming the size, then
+compiler output, source, box tables or SGR runs, clipped at the edge) and draws again on SIGWINCH,
+as nvim does. A toggle resizes only the pane being zoomed, so only its program repaints. The screen
+changes twice: tmux first redraws the window from what it already holds (on unzoom, all six panes),
+then the program's repaint arrives.
+
+**Complete** is the last damage in the 600 ms after z. A run fails unless, for every toggle, tmux's
+`window_zoomed_flag` flipped, the program redrew at the pane's new width, that last damage came
+after the redraw began, and it came at least 100 ms before the window ended. Nothing else paints in
+this scene. `bench/bakeoff --check-echo --workload tmux-zoom` checks that by pixels: the first damage
+had changed the screen, the screen at the end of each window is unchanged 0.7 s later, it is the same
+every time a pane is in the same state (the split view from before the first zoom included), and it
+differs between split and zoomed. It also prints how long after the last pixel change "complete"
+came. On the development host, for `xfce-vte084` and `alacritty-cpu`, all 20 final screens were
+right and "complete" was the last pixel change (median 0 ms; worst 4 ms, Alacritty).
+
+**tmux's own delay.** tmux 3.4, having passed a new size on to a pane, holds that pane's next one
+back until 250 ms have passed. It does not apply here: toggles are 600 ms apart, and the program had
+its SIGWINCH a few ms after the key (the "to the program's SIGWINCH" rows). A probe on this host
+confirmed the limit: with 330 or 630 ms between toggles SIGWINCH came 1 to 8 ms after the key; with
+230 ms it came later each time (4, 24, 46 up to 154 ms); closer still, tmux merged resizes and
+skipped redraws. So a user who zooms and unzooms within a quarter of a second waits for tmux, in any
+terminal.
+
+Each toggle's CPU and bytes are those of its own 600 ms window, and zoom and unzoom are never
+averaged together; the run's totals are left out of the summary. The X server's figure includes a
+little for connecting the program that types the key. The two panes differ a lot (which is why the
+tables also give each one's complete time): a median over both can fall between them, so read it with
+them. First damage is tmux's paint, not the program's, and is not marked between terminals.
+
 After them: `shell-echo`, `nvim-type`, `nvim-scroll`, `bulk-ascii`, `sgr-color`, `unicode` and
 **tmux-bulk-split** (bulk output cut to 20 MiB). `compare` has the others. Both display setups run:
 Xvnc, and Xvnc with the terminal on a remote X link. Two runs of each, in the order A B C, then
-C B A. Three builds take about 20 minutes (an estimate from a run on a loaded machine), four about
-25. Two runs make a thin estimate of the noise.
+C B A. Three builds take about 25 minutes (an estimate from a run on a loaded machine), four about
+33. Two runs make a thin estimate of the noise.
 
 ## Alike
 
@@ -95,6 +141,7 @@ so damage means pixels visible. It is still only the first damage:
   pane can repaint the cursor there, so this is not proof that the change was the key's.
 - **tmux-layout-switch** repaints in several steps: its first damage is not comparable between
   terminals (left unmarked). Read `complete_ms`, the last damage before the next key.
+- **tmux-zoom**'s first damage and complete times are described above.
 - `complete_ms` with a pixel check (**tmux-5pane-scroll**) times later paints by the X server's clock,
   in whole milliseconds. A paint caused by a tick within the 120 ms after a key counts too.
 

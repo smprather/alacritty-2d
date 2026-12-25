@@ -31,7 +31,7 @@ from xtrp.x11proxy import X11Proxy
 MIB = 1 << 20
 # many panes, layout changes and border drags: what the bake-off leads with
 PANE_WORKLOADS = ["tmux-5pane-type", "tmux-5pane-load", "tmux-5pane-scroll", "tmux-layout-switch",
-                  "tmux-border-drag"]
+                  "tmux-zoom", "tmux-border-drag"]
 ALL_WORKLOADS = [w for w in workloads.WORKLOADS if w not in PANE_WORKLOADS]
 # the older workloads the bake-off keeps, so that three builds still take about 20 minutes
 BAKEOFF_WORKLOADS = PANE_WORKLOADS + ["shell-echo", "nvim-type", "nvim-scroll", "bulk-ascii", "sgr-color",
@@ -217,12 +217,99 @@ def _measure_latency(term, xs, rfb, metrics, wl, geometry, require_focus=False):
         metrics["e2e_latency_ms"] = e2e
 
 
-def _tmux_query(ctx, fmt):
+def _tmux(ctx, *args):
     env = dict(platform.plain_env(), TMUX_TMPDIR=ctx.workdir)
-    r = subprocess.run(workloads.tmux_argv(ctx.tmux_socket, "display-message", "-p", "-t", "%0", fmt), env=env,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
-                       timeout=10)
-    return int(r.stdout.strip())
+    r = subprocess.run(workloads.tmux_argv(ctx.tmux_socket, *args), env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True, check=True, timeout=10)
+    return r.stdout.strip()
+
+
+def _tmux_query(ctx, fmt):
+    return int(_tmux(ctx, "display-message", "-p", "-t", "%0", fmt))
+
+
+def zoom_panes(ctx):
+    """{"narrow": pane id, "large": pane id} of the zoom scene."""
+    panes = [line.split() for line in
+             _tmux(ctx, "list-panes", "-F", "#{pane_id} #{pane_width} #{pane_height}").splitlines()]
+    return {"narrow": min(panes, key=lambda p: int(p[1]))[0],
+            "large": max(panes, key=lambda p: int(p[1]) * int(p[2]))[0]}
+
+
+def zoom_toggles(display, window, ctx, require_focus=False, blocks=None, cycles=None, before=None,
+                 after=None, **latency_kw):
+    """Zoom and unzoom panes with real prefix z keys and yield one dict per toggle: "action" ("zoom"
+    or "unzoom"), "pane" ("narrow" or "large"), the xlat sample, and "winch_ms" / "drawn_ms", when the
+    program in the pane got SIGWINCH and began to redraw. `before()` and `after()` run either side of
+    each toggle's time window; `after`'s result is under "after".
+
+    Fails unless tmux's window_zoomed_flag flipped, the program redrew at the pane's new width, the
+    last paint came after that redraw began, and it came ZOOM_MARGIN_MS before the window ended."""
+    panes = zoom_panes(ctx)
+    interval = workloads.ZOOM_INTERVAL_MS
+    for name in blocks or workloads.ZOOM_BLOCKS:
+        _tmux(ctx, "select-pane", "-t", panes[name])
+        time.sleep(0.5)                                  # the border colours
+        for i in range(2 * (cycles or workloads.ZOOM_CYCLES)):
+            action = "unzoom" if i % 2 else "zoom"
+            zoomed = _tmux_query(ctx, "#{window_zoomed_flag}")
+            if zoomed != i % 2:
+                raise RuntimeError("%s %s pane: window_zoomed_flag was %d beforehand" % (action, name, zoomed))
+            seen = len(_read_status(ctx.status_path))
+            if before is not None:
+                before()
+            sample = xlat.latency(display, window, 1, interval, detail=True, require_focus=require_focus,
+                                  key=workloads.ZOOM_KEY, prefix=workloads.ZOOM_PREFIX, **latency_kw)[0]
+            result = after() if after is not None else None
+            if _tmux_query(ctx, "#{window_zoomed_flag}") != 1 - zoomed:
+                raise RuntimeError("%s %s pane: prefix z did not toggle window_zoomed_flag" % (action, name))
+            if sample["ms"] is None:
+                raise RuntimeError("%s %s pane: nothing was painted" % (action, name))
+            width = int(_tmux(ctx, "display-message", "-p", "-t", panes[name], "#{pane_width}"))
+            paints = [e for e in _read_status(ctx.status_path)[seen:] if e["event"] == "paint"]
+            if not paints or paints[-1]["cols"] != width:
+                raise RuntimeError("%s %s pane: its program had not redrawn at %d columns: %r"
+                                   % (action, name, width, paints))
+            winch_ms = (paints[0]["winch_t"] - sample["inject_s"]) * 1000.0
+            drawn_ms = (paints[-1]["t"] - sample["inject_s"]) * 1000.0
+            if sample["done_ms"] < drawn_ms:
+                raise RuntimeError("%s %s pane: the last paint (%.1f ms) came before the program redrew "
+                                   "(%.1f ms)" % (action, name, sample["done_ms"], drawn_ms))
+            if sample["done_ms"] > interval - workloads.ZOOM_MARGIN_MS:
+                raise RuntimeError("%s %s pane: still painting after %.0f ms" % (action, name, sample["done_ms"]))
+            yield dict(sample, action=action, pane=name, winch_ms=winch_ms, drawn_ms=drawn_ms, after=result)
+
+
+def _measure_zoom(term, xs, rfb, proxy, ctx, metrics, require_focus=False):
+    """Zoom and unzoom, each measured by itself: times, and the CPU and bytes of its own window."""
+    def counters():
+        out = {"term_cpu_ms": proc_cpu_s(term.pid) * 1000.0}
+        xcpu = _cpu_s(xs.pid)
+        if xcpu is not None:
+            out["xserver_cpu_ms"] = xcpu * 1000.0
+        if rfb is not None:
+            out["vnc_bytes"] = rfb.stats()["bytes"]
+        if proxy is not None:
+            st = proxy.stats()
+            out["x11_bytes"] = st["c2s_bytes"] + st["s2c_bytes"]
+        return out
+
+    start = [None]
+
+    def before():
+        start[0] = counters()
+
+    def after():
+        end = counters()
+        return {k: end[k] - v for k, v in start[0].items() if k in end}
+
+    for t in zoom_toggles(xs.display, term.window, ctx, require_focus=require_focus, before=before,
+                          after=after):
+        values = dict(t["after"], latency_ms=t["ms"], complete_ms=t["done_ms"], winch_ms=t["winch_ms"])
+        for name, value in values.items():
+            metrics.setdefault("%s_%s" % (t["action"], name), []).append(value)
+        # the two panes differ a lot, so a median over both can sit between them
+        metrics.setdefault("%s_%s_complete_ms" % (t["action"], t["pane"]), []).append(t["done_ms"])
 
 
 def _measure_drag(term, xs, ctx, metrics, geometry):
@@ -343,6 +430,8 @@ def run_one(key, iteration, n_bytes, registry, xs, xlat_info, rfb, proxy, rc, li
             dw.reset()
             if wl.kind == "latency":
                 _measure_latency(term, xs, rfb, metrics, wl, geometry, require_focus=live)
+            elif wl.kind == "zoom":
+                _measure_zoom(term, xs, rfb, proxy, ctx, metrics, require_focus=live)
             elif wl.kind == "drag":
                 _measure_drag(term, xs, ctx, metrics, geometry)
             else:

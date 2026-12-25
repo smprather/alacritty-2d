@@ -107,6 +107,7 @@ class WorkloadTableTest(unittest.TestCase):
                          ["nvim-type", "shell-echo", "tmux-5pane-load", "tmux-5pane-scroll", "tmux-5pane-type",
                           "tmux-layout-switch", "tmux-pane-switch", "tmux-type", "tmux-type-load"])
         self.assertEqual(kinds["tmux-border-drag"], "drag")
+        self.assertEqual(kinds["tmux-zoom"], "zoom")
 
     def test_every_command_is_an_argv_list(self):
         for name, w in sorted(WORKLOADS.items()):
@@ -130,7 +131,7 @@ class WorkloadTableTest(unittest.TestCase):
 
     def test_scenes_have_a_fixed_size_and_the_same_panes_every_time(self):
         for name, panes in (("tmux-5pane-type", 5), ("tmux-5pane-load", 5), ("tmux-5pane-scroll", 5),
-                            ("tmux-layout-switch", 6), ("tmux-border-drag", 5)):
+                            ("tmux-layout-switch", 6), ("tmux-zoom", 6), ("tmux-border-drag", 5)):
             argv = WORKLOADS[name].command(self.ctx())
             with open(argv[-1]) as f:
                 script = f.read()
@@ -142,6 +143,19 @@ class WorkloadTableTest(unittest.TestCase):
         layout = workloads.custom_layout([(1, [1]), (1, [1, 1])], width=81, height=25)
         self.assertEqual(layout[5:], "81x25,0,0{40x25,0,0,0,40x25,41,0[40x12,41,0,1,40x12,41,13,2]}")
         self.assertEqual(len(workloads.layout_cycle()), len(set(workloads.layout_cycle())))
+
+    def test_zoom_pane_programs_draw_for_their_size(self):
+        for seed in range(1, 7):
+            lines = workloads.app_lines(seed)
+            self.assertEqual(lines, workloads.app_lines(seed))
+            small = workloads.app_frame(seed, lines, 22, 55).decode()
+            big = workloads.app_frame(seed, lines, 190, 55).decode()
+            self.assertIn("pane %d  22x55" % seed, small)
+            self.assertIn("pane %d  190x55" % seed, big)
+            self.assertIn("\x1b[?7l", big)                      # clipped at the edge, never wrapped
+            self.assertEqual(big.count("\x1b[2K"), 55)
+            self.assertEqual(workloads.app_frame(seed, lines, 62, 17).decode().count("\x1b[2K"), 17)
+        self.assertEqual(len({tuple(workloads.app_lines(n)) for n in range(1, 7)}), 6)
 
     def test_sync_variant_sets_env(self):
         self.assertIn("XTRP_SYNC=1", WORKLOADS["nvim-type"].command(self.ctx(sync=True)))
@@ -241,6 +255,49 @@ class PayloadTest(unittest.TestCase):
         first = out.split(b"\x1b[H")[1]
         lines = first.split(b"\r\n")[:8]
         self.assertEqual([len(line) for line in lines], [30] * 8, lines[:2])
+
+    def test_pane_app_redraws_and_reports_after_a_resize(self):
+        import fcntl
+        import pty
+        import select
+        import signal
+        import struct
+        import termios
+        master, slave = pty.openpty()
+
+        def size(cols, rows):
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+        def read_until(text):
+            out, deadline = b"", time.monotonic() + 30
+            while text not in out and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    out += os.read(master, 65536)
+            self.assertIn(text, out)
+
+        size(40, 10)
+        proc = subprocess.Popen([sys.executable, "-m", "xtrp", "workload", "pane-app", "--seed", "3",
+                                 "--status", self.status], stdout=slave,
+                                env=dict(os.environ, PYTHONPATH=BENCH))
+        try:
+            read_until(b"pane 3  40x10")
+            self.assertFalse(os.path.exists(self.status))           # the first drawing is no redraw
+            size(80, 20)
+            sent = time.monotonic()
+            proc.send_signal(signal.SIGWINCH)
+            read_until(b"pane 3  80x20")
+            deadline = time.monotonic() + 30
+            while not os.path.exists(self.status) and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.01)[0]:        # it reports once all is written
+                    os.read(master, 65536)
+            event = read_status(self.status)[0]
+        finally:
+            proc.kill()
+            proc.wait()
+            os.close(master)
+            os.close(slave)
+        self.assertEqual((event["event"], event["seed"], event["cols"], event["rows"]), ("paint", 3, 80, 20))
+        self.assertTrue(sent <= event["winch_t"] <= event["t"], (sent, event))
 
     def test_compile_log_payload_counts_bytes(self):
         ev = self.run_payload("compile-log", "--lines", "200")

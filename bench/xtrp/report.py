@@ -26,7 +26,10 @@ METRIC_DIRECTION = {m: -1 for m in (
     # keys followed by a separate later paint: the first damage may not be the echo, so more of them
     # in the candidate means its latency_ms needs checking before it is believed
     "latency_multi_paint")}
+METRIC_DIRECTION.update({"%s_%s" % (action, m): -1 for action in ("zoom", "unzoom") for m in (
+    "latency_ms", "complete_ms", "narrow_complete_ms", "large_complete_ms", "term_cpu_ms", "xserver_cpu_ms", "vnc_bytes", "x11_bytes")})
 METRIC_DIRECTION.update({
+    "zoom_winch_ms": 0, "unzoom_winch_ms": 0,      # tmux's own delay more than the terminal's
     "throughput_mb_s": 1,
     "frames": 1,                 # fullscreen-redraw frames written in its fixed time: more = kept up
     "vnc_copyrect_area": 0,      # more CopyRect is the goal of scroll-by-copy, not a regression

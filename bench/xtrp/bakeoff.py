@@ -27,19 +27,46 @@ BUILDS = ("xfce-vte084", "xfce-vte084-opt", "alacritty-cpu")
 GL_BUILD = "alacritty-gl"
 NOISE_PCT = 5.0
 BUSY_LIMIT = 0.10               # fraction of all CPUs other processes may use before a warning
-LOAD_LIMIT = 1.0
-ECHO_WORKLOADS = ("tmux-5pane-type", "tmux-5pane-scroll", "tmux-layout-switch", "shell-echo", "nvim-type")
+ECHO_WORKLOADS = ("tmux-5pane-type", "tmux-5pane-scroll", "tmux-layout-switch", "tmux-zoom", "shell-echo",
+                  "nvim-type")
+# tmux-zoom reports zoom and unzoom apart; the run's totals would add the two together
+ZOOM_MIXED = ("term_cpu_s", "xserver_cpu_s", "vnc_bytes", "vnc_copyrect_area", "damage_area_px", "x11_bytes",
+              "x11_requests", "x11_replies")
 ECHO_SAMPLES = 40
 
 # (title, metric, statistic of a run's samples, sign (+1 more is better, -1 less, 0 never marked),
 #  comparable between different terminals, note)
 Row = collections.namedtuple("Row", "title metric stat sign cross note")
+
+
+def _zoom_rows(action):
+    name, m = action.upper(), action + "_"
+    first = "the first paint is tmux's, before the program in the pane has redrawn; not marked between terminals"
+    return (
+        Row(name + " first damage, median (ms)", m + "latency_ms", "median", -1, False, first),
+        Row(name + " first damage, p90 (ms)", m + "latency_ms", "p90", -1, False, ""),
+        Row(name + " screen complete, median (ms)", m + "complete_ms", "median", -1, True,
+            "prefix z to the last paint, the program's redraw after SIGWINCH included"),
+        Row(name + " screen complete, p90 (ms)", m + "complete_ms", "p90", -1, True, ""),
+        Row(name + " screen complete, the narrow pane, median (ms)", m + "narrow_complete_ms", "median", -1, True,
+            ""),
+        Row(name + " screen complete, the large pane, median (ms)", m + "large_complete_ms", "median", -1, True,
+            ""),
+        Row(name + " to the program's SIGWINCH, median (ms)", m + "winch_ms", "median", 0, True,
+            "key through terminal and tmux to the program: the part no paint can precede; never marked"),
+        Row(name + " terminal CPU per toggle, median (ms)", m + "term_cpu_ms", "median", -1, True, ""),
+        Row(name + " X server CPU per toggle, median (ms)", m + "xserver_cpu_ms", "median", -1, True, ""),
+        Row(name + " VNC bytes per toggle, median", m + "vnc_bytes", "median", -1, True, ""),
+        Row(name + " X11 bytes per toggle, median", m + "x11_bytes", "median", -1, True, ""))
+
+
 ROWS = (
     Row("Latency, median (ms): key to first damage", "latency_ms", "median", -1, True, ""),
     Row("Latency, p90 (ms)", "latency_ms", "p90", -1, True, ""),
     Row("Screen complete, median (ms): key to last paint", "complete_ms", "median", -1, True,
         "a page scroll, or a whole tmux layout switch"),
     Row("Screen complete, p90 (ms)", "complete_ms", "p90", -1, True, ""),
+) + _zoom_rows("zoom") + _zoom_rows("unzoom") + (
     Row("Border drag lag, median (ms): last mouse move to last paint", "drag_lag_ms", "median", -1, True,
         "a 20-cell drag of a tmux pane border at 60 moves a second"),
     Row("Frames shown during a border drag (of 20 moves)", "drag_paints", "median", 0, True,
@@ -94,9 +121,10 @@ def machine_load(seconds=3.0):
     return {"busy": _busy_fraction(seconds), "loadavg": list(os.getloadavg()), "cpus": os.cpu_count()}
 
 
-def is_busy(load, check_loadavg=True):
-    """`check_loadavg` is for before a run: afterwards the load average is the harness's own."""
-    return load["busy"] > BUSY_LIMIT or (check_loadavg and load["loadavg"][0] > LOAD_LIMIT)
+def is_busy(load):
+    """CPU use measured just now. The load average is shown but not judged: it still counts work that
+    has ended."""
+    return load["busy"] > BUSY_LIMIT
 
 
 def _load_text(load):
@@ -166,6 +194,8 @@ def collect(records, row):
         k = r["key"]
         if row.metric == "throughput_mb_s" and k["workload"] == "fullscreen-redraw":
             continue                          # output is paced at 60 frames a second
+        if k["workload"] == "tmux-zoom" and row.metric in ZOOM_MIXED:
+            continue
         value = _value(r["metrics"], row)
         if value is None:
             continue
@@ -262,15 +292,20 @@ HEADLINE_METRICS = (("tmux-5pane-type", "latency_ms"), ("tmux-5pane-load", "late
                     ("tmux-5pane-load", "vnc_bytes"), ("tmux-5pane-scroll", "complete_ms"),
                     ("tmux-5pane-scroll", "term_cpu_s"), ("tmux-layout-switch", "complete_ms"),
                     ("tmux-layout-switch", "term_cpu_s"), ("tmux-layout-switch", "x11_bytes"),
-                    ("tmux-layout-switch", "vnc_bytes"), ("tmux-border-drag", "drag_lag_ms"),
-                    ("tmux-border-drag", "term_cpu_s"), ("tmux-border-drag", "x11_bytes"),
-                    ("tmux-border-drag", "vnc_bytes"))
+                    ("tmux-layout-switch", "vnc_bytes")) + tuple(
+    ("tmux-zoom", "%s_%s" % (action, metric), stat) for action in ("zoom", "unzoom")
+    for metric, stat in (("latency_ms", "median"), ("latency_ms", "p90"), ("complete_ms", "median"),
+                         ("complete_ms", "p90"), ("term_cpu_ms", "median"), ("xserver_cpu_ms", "median"),
+                         ("vnc_bytes", "median"), ("x11_bytes", "median"))) + (
+                    ("tmux-border-drag", "drag_lag_ms"), ("tmux-border-drag", "term_cpu_s"),
+                    ("tmux-border-drag", "x11_bytes"), ("tmux-border-drag", "vnc_bytes"))
 
 
 def _headline(data, display, rtt, builds, kinds, multi):
     lines = []
-    for workload, metric in HEADLINE_METRICS:
-        row, table = next((row, table) for row, table in data if row.metric == metric and row.stat == "median")
+    for workload, metric, *stat in HEADLINE_METRICS:
+        row, table = next((row, table) for row, table in data
+                          if row.metric == metric and row.stat == (stat[0] if stat else "median"))
         cell = table.get((display, rtt, workload))
         if cell:
             lines.append("| %s: %s | %s |" % (workload, row.title.split(":")[0], _cells(
@@ -342,14 +377,44 @@ def render_summary(records, builds, meta):
 # --------------------------------------------------------------------------- echo check
 
 
-def check_echo(registry, builds, progress=lambda line: None):
+def _check_zoom(xs, term, ctx, area, progress):
+    """check_echo for tmux-zoom: also, is the screen at the end of each toggle's window the final one?
+    It must stay as it is for 0.7 s more, and be the same every time the same pane is in the same state
+    (the split view from before the first zoom included), the zoomed view differing from it."""
+    path = os.path.join(ctx.workdir, "shot.ppm")
+
+    def shot():
+        xlat.shot(xs.display, term.window, path)
+        with open(path, "rb") as f:
+            return f.read()
+
+    panes = runner.zoom_panes(ctx)
+    states, counts, overshoot = {}, collections.Counter(), []
+    for name in ("narrow", "large"):
+        runner._tmux(ctx, "select-pane", "-t", panes[name])
+        time.sleep(1.0)
+        states[name, "unzoom"] = shot()
+        for t in runner.zoom_toggles(xs.display, term.window, ctx, blocks=[name], after=shot, region=area,
+                                     verify_pixels=True, verify_last=True):
+            time.sleep(0.7)
+            wrong = shot() != t["after"] or states.setdefault((name, t["action"]), t["after"]) != t["after"]
+            wrong = wrong or states[name, "unzoom"] == states.get((name, "zoom"))
+            counts.update(keys=1, seen=1, unchanged_first=1 if t["unchanged"] else 0,
+                          later_paints=1 if t["paints"] > 1 else 0, wrong_final=1 if wrong else 0)
+            overshoot.append(t["done_ms"] - t["changed_ms"])
+    progress("tmux-zoom: screen complete came %.1f ms (median; worst %.1f) after the last pixel change"
+             % (summarize(overshoot)["median"], max(overshoot)))
+    return {k: counts[k] for k in ("keys", "seen", "unchanged_first", "later_paints", "wrong_final")}
+
+
+def check_echo(registry, builds, progress=lambda line: None, names=ECHO_WORKLOADS):
     """Does latency_ms time a visible change in each build? For each typing workload, pixel-check the
     whole window after every damage: [(build, workload, {...counts})]. Not a timing run."""
     out = []
     block_size = "large"
     with XServer("xvfb") as xs:
         for name in builds:
-            for wl_name in ECHO_WORKLOADS:
+            for wl_name in names:
                 wl = workloads.WORKLOADS[wl_name]
                 with contextlib.ExitStack() as stack:
                     workdir = tempfile.mkdtemp(prefix="xtrp-echo-")
@@ -370,6 +435,11 @@ def check_echo(registry, builds, progress=lambda line: None):
                         cols, rows = term_cells
                         area = runner._region_px(wl.region, {"window_px": [g["width"], g["height"]],
                                                              "cells": [cols, rows]})
+                    if wl.kind == "zoom":
+                        counts = _check_zoom(xs, term, ctx, area, progress)
+                        out.append((name, wl_name, counts))
+                        progress("%s %s: %s" % (name, wl_name, counts))
+                        continue
                     samples = xlat.latency(xs.display, term.window, ECHO_SAMPLES, 300, detail=True,
                                            region=area, verify_pixels=True)
                 seen = [s for s in samples if s["ms"] is not None]
@@ -396,6 +466,9 @@ def main(argv=None):
     parser.add_argument("--out", help="output directory (default results/raw/<time>-bakeoff)")
     parser.add_argument("--iterations", type=int, help="runs per configuration (rounded up to even)")
     parser.add_argument("--builds", help="alternative builds.json")
+    parser.add_argument("--build", action="append", help="run this build instead of the usual ones (repeatable)")
+    parser.add_argument("--workload", action="append",
+                        help="run only this workload, with the preset's displays (repeatable)")
     parser.add_argument("--report", metavar="DIR", help="only rewrite the summary of an earlier run")
     parser.add_argument("--check-echo", action="store_true",
                         help="instead of measuring, check that latency times a visible change")
@@ -412,7 +485,11 @@ def main(argv=None):
         return _write_summary(args.report, meta)
 
     registry = load_builds(args.builds)
-    names = list(BUILDS) + ([GL_BUILD] if args.gl else [])
+    for kind, given, known in (("build", args.build, registry), ("workload", args.workload, workloads.WORKLOADS)):
+        for name in given or ():
+            if name not in known:
+                parser.error("unknown %s %s (there are: %s)" % (kind, name, ", ".join(known)))
+    names = list(collections.OrderedDict.fromkeys((args.build or list(BUILDS)) + ([GL_BUILD] if args.gl else [])))
     builds, missing = available(registry, names)
     for name, path in missing:
         _say("skipped %s: no binary at %s" % (name, path))
@@ -420,11 +497,15 @@ def main(argv=None):
         _say("nothing to run; build one first: bench/build-bakeoff vte vte084")
         return 2
     if args.check_echo:
-        print("| build | workload | keys | seen | first damage changed nothing | second paint |")
-        print("|---|---|---:|---:|---:|---:|")
-        for name, wl, c in check_echo(registry, builds, _say):
-            print("| %s | %s | %d | %d | %d | %d |" % (name, wl, c["keys"], c["seen"], c["unchanged_first"],
-                                                    c["later_paints"]))
+        echo = [w for w in ECHO_WORKLOADS if not args.workload or w in args.workload]
+        if not echo:
+            parser.error("--check-echo covers only %s" % ", ".join(ECHO_WORKLOADS))
+        print("| build | workload | keys | seen | first damage changed nothing | second paint | "
+              "wrong final screen |")
+        print("|---|---|---:|---:|---:|---:|---:|")
+        for name, wl, c in check_echo(registry, builds, _say, echo):
+            print("| %s | %s | %d | %d | %d | %d | %s |" % (name, wl, c["keys"], c["seen"], c["unchanged_first"],
+                                                         c["later_paints"], c.get("wrong_final", "-")))
         return 0
 
     out = args.out or os.path.join(_REPO, "results", "raw", time.strftime("%Y%m%d-%H%M%S") + "-bakeoff")
@@ -441,10 +522,15 @@ def main(argv=None):
                                 % _load_text(meta["load_before"]))
         _say("warning: " + meta["warnings"][-1])
     began = time.monotonic()
-    runner.run_preset(args.preset, builds, out, iterations=args.iterations, builds_path=args.builds)
+    preset = args.preset
+    if args.workload:
+        chosen = list(collections.OrderedDict.fromkeys(args.workload))
+        preset = [dict(block, workloads=chosen) for block in runner.PRESETS[args.preset]]
+        meta["workloads"] = chosen
+    runner.run_preset(preset, builds, out, iterations=args.iterations, builds_path=args.builds)
     meta["duration_s"] = time.monotonic() - began
     meta["load_after"] = machine_load()
-    if is_busy(meta["load_after"], check_loadavg=False):
+    if is_busy(meta["load_after"]):
         meta["warnings"].append("other processes were using the CPU right after the run (%s)"
                                 % _load_text(meta["load_after"]))
         _say("warning: " + meta["warnings"][-1])

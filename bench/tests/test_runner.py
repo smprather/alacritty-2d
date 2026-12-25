@@ -7,9 +7,10 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tests.xenv import need_tool, pid_alive
-from xtrp import platform
+from xtrp import platform, workloads
 from xtrp.model import RunKey, load_records, write_record
 from xtrp.runner import PRESETS, expand, run_preset
 from xtrp.terminal import descendants
@@ -202,6 +203,24 @@ class RunnerTest(unittest.TestCase):
         drag = recs["tmux-border-drag"]["metrics"]
         self.assertEqual(len(drag["drag_lag_ms"]), 6)
         self.assertTrue(all(v is not None and v > 0 for v in drag["drag_lag_ms"]), drag)
+
+    def test_zoom_toggles_a_narrow_and_a_large_pane(self):
+        need_tool("tmux")
+        preset = [{"displays": ["xvnc+x11remote"], "wms": ["none"], "sizes": ["large"], "fonts": ["dejavu"],
+                   "workloads": ["tmux-zoom"], "iterations": 1}]
+        with mock.patch.object(workloads, "ZOOM_CYCLES", 1):
+            run_preset(preset, ["baseline"], self.out)
+        record = load_records(self.out)[0]
+        self.assertEqual(record["flags"]["errors"], [])
+        metrics = record["metrics"]
+        for action in ("zoom", "unzoom"):
+            for name in ("latency_ms", "complete_ms", "winch_ms", "term_cpu_ms", "xserver_cpu_ms",
+                         "vnc_bytes", "x11_bytes"):
+                self.assertEqual(len(metrics["%s_%s" % (action, name)]), 4, (action, name))
+            self.assertEqual(len(metrics[action + "_narrow_complete_ms"]), 2)
+            self.assertEqual(len(metrics[action + "_large_complete_ms"]), 2)
+            self.assertTrue(all(a <= b for a, b in zip(metrics[action + "_latency_ms"],
+                                                       metrics[action + "_complete_ms"])), metrics)
 
     def test_broken_build_is_recorded_and_matrix_continues(self):
         builds = os.path.join(self.out, "builds.json")

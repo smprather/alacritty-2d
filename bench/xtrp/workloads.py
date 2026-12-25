@@ -12,6 +12,7 @@ import json
 import os
 import random
 import shlex
+import signal
 import sys
 import time
 
@@ -448,6 +449,28 @@ def _tmux_layout_switch(ctx):
                   extra=["select-layout tiled"] + binds + ["set-option key-table l0"])
 
 
+# Zoom and unzoom (prefix z, tmux's own `resize-pane -Z` binding). The runner picks the narrowest and
+# the largest pane and toggles each in turn: ZOOM_CYCLES zooms and unzooms per block.
+ZOOM_PREFIX, ZOOM_KEY = "ctrl+b", "z"
+ZOOM_BLOCKS = ("narrow", "large", "narrow", "large")
+ZOOM_CYCLES = 5
+# well above the 250 ms for which tmux holds back a pane's next resize after one it has just passed on
+ZOOM_INTERVAL_MS = 600
+ZOOM_MARGIN_MS = 100            # the last paint must come this long before the window ends
+
+
+def zoom_layout():
+    """Six panes: two stacked wide ones, three in the middle and a narrow full-height side pane."""
+    return custom_layout([(5, [3, 2]), (3, [1, 1, 1]), (1, [1])])
+
+
+def _tmux_zoom(ctx):
+    """Six panes of full-screen programs that redraw for their size on SIGWINCH."""
+    others = [_pane(ctx, "pane-app", "--seed", str(n)) for n in range(2, 7)]
+    return _scene(ctx, _pane(ctx, "pane-app", "--seed", "1"), _SIX_SPLITS, others,
+                  extra=["select-layout tiled", "select-layout %s" % shlex.quote(zoom_layout())])
+
+
 def _tmux_border_drag(ctx):
     """Five full panes and the mouse on, for dragging the border right of the top left pane. No program
     that repaints on a resize: tmux holds back a pane's new size for up to 250 ms, which would put the
@@ -468,6 +491,7 @@ WORKLOADS = {w.name: w for w in (
              complete=True),
     Workload("tmux-layout-switch", "latency", _tmux_layout_switch, 60, e2e=False, samples=30,
              interval_ms=300, complete=True),
+    Workload("tmux-zoom", "zoom", _tmux_zoom, 120, e2e=False),
     Workload("tmux-border-drag", "drag", _tmux_border_drag, 60, e2e=False),
     Workload("shell-echo", "latency",
              lambda ctx: _env_prefix(ctx, "PS1=$ ") + ["bash", "--norc", "--noprofile", "-i"], 60),
@@ -586,6 +610,56 @@ def _pane_text(seed):
         time.sleep(3600)
 
 
+def app_lines(seed, n=80):
+    """The text of one pane-app: compiler output, source code, box tables or SGR runs, by seed, with
+    several pieces to a line so that a zoomed pane has more to show."""
+    kind = seed % 4
+    if kind == 0:
+        data = b"".join(gen_compile_log(4 * n, seed))
+    elif kind == 1:
+        data = gen_source_file(4 * n, seed).encode()
+    elif kind == 2:
+        data = b"".join(gen_box(64 * n * 4, seed))
+    else:
+        data = b"".join(gen_sgr(2000 * n, seed))
+    pieces = data.decode("utf-8").splitlines()
+    return ["  ".join(pieces[(3 * i + j) % len(pieces)] for j in range(3)) for i in range(n)]
+
+
+def app_frame(seed, lines, cols, rows):
+    """The whole screen of a pane-app of cols x rows: a header naming the size, then text clipped at
+    the right edge (autowrap off)."""
+    out = ["\x1b[?25l\x1b[?7l"]
+    header = "\x1b[7m pane %d  %dx%d \x1b[0m" % (seed, cols, rows)
+    for y, line in enumerate([header] + lines[:rows - 1]):
+        out.append("\x1b[%d;1H\x1b[0m\x1b[2K%s" % (y + 1, line))
+    out.append("\x1b[0m\x1b[J" if len(lines) < rows - 1 else "\x1b[0m")
+    return "".join(out).encode("utf-8")
+
+
+def _pane_app(status_path, seed):
+    """A full-screen program: draws for the pty's size, and again after every SIGWINCH, as nvim does.
+    Each redraw is reported with when the signal arrived and when the drawing began."""
+    lines = app_lines(seed)
+    rfd, wfd = os.pipe()
+    os.set_blocking(wfd, False)
+    seen = [None]
+
+    def on_winch(signum, frame):
+        seen[0] = time.monotonic()
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.set_wakeup_fd(wfd)
+    while True:
+        winch, t0 = seen[0], time.monotonic()
+        size = os.get_terminal_size(1)
+        _write_all(app_frame(seed, lines, size.columns, size.lines))
+        if winch is not None:
+            _emit(status_path, {"event": "paint", "seed": seed, "winch_t": winch, "t": t0,
+                                "cols": size.columns, "rows": size.lines})
+        os.read(rfd, 1024)
+
+
 def _pane_log(go, seed, lines_per_s, chunk_s):
     """After the go file, compiler output at a steady rate: the same work for every terminal."""
     lines = b"".join(gen_compile_log(4000, seed)).split(b"\n")[:-1]
@@ -606,6 +680,8 @@ def run_payload(name, status, n_bytes=None, lines=None, seconds=None, cols=None,
     The data is generated first; the start event and the writing wait for the go file. `modes` is
     for the test-only input-echo payload."""
     sync = os.environ.get("XTRP_SYNC") == "1"
+    if name == "pane-app":
+        return _pane_app(status, seed)
     if name == "pane-text":
         return _pane_text(seed)
     if name == "pane-tick":
