@@ -47,7 +47,7 @@ Different:
 | `term_cpu_s`, `xserver_cpu_s` | yes; llvmpipe threads count as terminal CPU |
 | `vnc_bytes`, `x11_*_bytes` | yes: what goes over the wire |
 | `e2e_latency_ms` | yes, as "first VNC update after the key"; it is not pixel-checked |
-| `latency_ms` | only where `latency_multi_paint` is 0 for both, and for `tmux-type-load` (pixel-checked). Otherwise it may time the first part of a frame, or an earlier paint |
+| `latency_ms` | only where `latency_multi_paint` is 0 for both, and for the pixel-checked tmux-type-load workload. Otherwise it may time the first part of a frame, or an earlier paint |
 | `startup_ms` | roughly: time to a mapped window, not to the first text |
 | `damage_area_px` | roughly: what each toolkit declares, not what changed |
 | `damage_events`, `vnc_updates`, `vnc_rects`, `x11_requests`, `x11_replies`, `startup_x11_replies` | no: they count how each toolkit splits its work |
