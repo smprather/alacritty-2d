@@ -85,6 +85,7 @@ impl Backend {
     ) -> (f32, f32) {
         match self {
             Backend::Gl(gl) => {
+                font.warn_unused_by_gl();
                 let _ = gl.glyph_cache.update_font_size(font);
                 compute_cell_size(config, &gl.glyph_cache.font_metrics())
             },

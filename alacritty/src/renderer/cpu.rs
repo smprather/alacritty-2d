@@ -16,7 +16,7 @@ use winit::raw_window_handle::RawWindowHandle;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 
-use crate::config::font::Font;
+use crate::config::font::{Antialiasing, Font, Hinting};
 use crate::display::SizeInfo;
 use crate::display::color::Rgb;
 use crate::display::content::RenderableCell;
@@ -344,8 +344,19 @@ impl CpuRenderer {
             cell_width_scale: 1.,
             cell_height_scale: 1.,
             scale_factor: self.scale_factor,
-            antialias: vtedraw::Antialias::Default,
-            hint: vtedraw::Hint::Default,
+            antialias: match font.antialiasing {
+                Antialiasing::Default => vtedraw::Antialias::Default,
+                Antialiasing::None => vtedraw::Antialias::None,
+                Antialiasing::Grayscale => vtedraw::Antialias::Gray,
+                Antialiasing::Subpixel => vtedraw::Antialias::Subpixel,
+            },
+            hint: match font.hinting {
+                Hinting::Default => vtedraw::Hint::Default,
+                Hinting::None => vtedraw::Hint::None,
+                Hinting::Slight => vtedraw::Hint::Slight,
+                Hinting::Medium => vtedraw::Hint::Medium,
+                Hinting::Full => vtedraw::Hint::Full,
+            },
         };
 
         if !self.context.set_font(&description) {

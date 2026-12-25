@@ -320,6 +320,29 @@ macOS:     { family = _"Menlo"_,     style = _"Regular"_ }
 
 	Default: _true_
 
+*antialiasing* = _"default"_ | _"none"_ | _"grayscale"_ | _"subpixel"_
+
+	How the edges of text are smoothed. Use _"none"_ for slow VNC links, and
+	avoid _"subpixel"_ over remote desktops.
+
+	_"default"_ follows fontconfig; the other values override it. _"none"_
+	also applies to the lines Alacritty draws itself, like rounded corners,
+	diagonals and undercurls; color emoji keep their shades. _"subpixel"_
+	takes the subpixel order from fontconfig's _rgba_, or else uses RGB.
+
+	Only used with *debug.renderer* = _"cpu"_.
+
+	Default: _"default"_
+
+*hinting* = _"default"_ | _"none"_ | _"slight"_ | _"medium"_ | _"full"_
+
+	How far glyph outlines are fitted to the pixel grid. _"default"_ follows
+	fontconfig.
+
+	Only used with *debug.renderer* = _"cpu"_.
+
+	Default: _"default"_
+
 # COLORS
 
 This section documents the *[colors]* table of the configuration file.

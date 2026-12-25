@@ -1,7 +1,11 @@
 /* Bodies for the GTK and GDK calls declared by the shim headers. */
 #include <gtk/gtk.h>
 
+#include "../src/fontmap.hh"
+
 namespace {
+
+PangoFontMap *s_font_map;
 
 struct VtdSettings {
     GObject parent;
@@ -41,6 +45,12 @@ vtd_settings_get_type()
 
 } // namespace
 
+void
+vtd_shim_set_font_map(PangoFontMap *map)
+{
+    s_font_map = map;
+}
+
 GdkScreen *
 gtk_widget_get_screen(GtkWidget *)
 {
@@ -57,5 +67,6 @@ gtk_settings_get_for_screen(GdkScreen *)
 PangoContext *
 gdk_pango_context_get_for_screen(GdkScreen *)
 {
-    return pango_font_map_create_context(pango_cairo_font_map_get_default());
+    return pango_font_map_create_context(s_font_map ? s_font_map
+                                                    : pango_cairo_font_map_get_default());
 }
