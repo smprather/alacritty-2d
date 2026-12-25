@@ -105,6 +105,9 @@ class Side:
         os.close(write)
         with os.fdopen(read) as pipe:
             self.name = ":" + pipe.readline().strip()
+        self.outer = None
+        if options.get("nxagent"):
+            self._nxagent(limit)
         self.d = display.Display(self.name)
         self.root = self.d.screen().root
         self.dummy = self.root.create_window(SCREEN[0] - 2, SCREEN[1] - 2, 1, 1, 0, X.CopyFromParent)
@@ -158,6 +161,28 @@ class Side:
             self.conn.settimeout(20)
         self.window = self._find_window()
 
+    def _nxagent(self, limit):
+        """Put nxagent on the Xvfb and the terminal on nxagent; shots stay the Xvfb's."""
+        number = next(n for n in range(200, 400) if not Path(f"/tmp/.X11-unix/X{n}").exists())
+        env = dict(os.environ, DISPLAY=self.name, HOME=str(self.work))
+        with (self.work / "nxagent.log").open("wb") as log:
+            agent = subprocess.Popen(
+                [*limit, "nxagent", "-ac", "-nolisten", "tcp", "-geometry", "%dx%d+0+0" % SCREEN, f":{number}"],
+                env=env,
+                stdout=log,
+                stderr=log,
+            )
+        self.procs.append(agent)
+        self.outer = display.Display(self.name)
+        self.name = f":{number}"
+        for _ in range(500):
+            try:
+                display.Display(self.name).close()
+                return
+            except Exception:
+                time.sleep(0.02)
+        raise Dead("no nxagent")
+
     def _find_window(self):
         for _ in range(500):
             for window in self.root.query_tree().children:
@@ -181,7 +206,13 @@ class Side:
         g = self.window.get_geometry()
         width = min(g.width, SCREEN[0] - g.x)
         height = min(g.height, SCREEN[1] - g.y)
-        image = self.window.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
+        if self.outer is None:
+            image = self.window.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
+        else:
+            # What the user would see, which nxagent may paint later than it is told to.
+            self.d.sync()
+            root = self.outer.screen().root
+            image = root.get_image(g.x, g.y, width, height, X.ZPixmap, 0xFFFFFFFF)
         pixels = np.frombuffer(image.data, np.uint8).reshape(height, width, 4)
         return pixels if image.depth == 32 else pixels[:, :, :3]
 
@@ -1151,8 +1182,9 @@ def save(out, options, ops, result):
 @click.option("--shrink-time", default=240, show_default=True, help="seconds spent minimising a failure; 0: none")
 @click.option("--replay", type=click.Path(path_type=Path, exists=True), help="run a saved case.json")
 @click.option("--mode", type=click.Choice(["raw", "panes", "tmux", "mix"]), default="mix", show_default=True)
+@click.option("--nxagent", is_flag=True, help="run both terminals on nxagent, which has no XInput 2")
 @click.option("--without", multiple=True, help="operation kinds to leave out")
-def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, without):
+def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, nxagent, without):
     """Compare incremental with full repaints under random terminal activity."""
     if not shutil.which("Xvfb"):
         raise click.ClickException("Xvfb is needed")
@@ -1180,6 +1212,7 @@ def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, without)
         rng = random.Random(seed)
         options = make_options(seed, opacity)
         # The user lives in tmux, so most of the mix imitates or runs it.
+        options["nxagent"] = nxagent
         options["mode"] = mode if mode != "mix" else ["panes", "tmux", "raw", "panes", "tmux"][seed % 5]
         ops = make_ops(options["mode"], rng, steps, without)
         stats = {}
