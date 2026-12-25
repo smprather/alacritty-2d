@@ -1075,10 +1075,14 @@ relied upon.
 	Example:
 		_ALACRITTY_EXTRA_LOG_TARGETS="winit;vte" alacritty -vvv_
 
-*renderer* = _"glsl3"_ | _"gles2"_ | _"gles2pure"_ | _"None"_
+*renderer* = _"glsl3"_ | _"gles2"_ | _"gles2pure"_ | _"cpu"_ | _"None"_
 
 	Force use of a specific renderer, _"None"_ will use the highest available
-	one.
+	OpenGL one.
+
+	_"cpu"_ draws in software without loading OpenGL. It requires X11, so it
+	runs through XWayland on Wayland. Changing to or from it requires a
+	restart.
 
 	Default: _"None"_
 

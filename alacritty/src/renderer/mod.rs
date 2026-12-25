@@ -23,6 +23,7 @@ use crate::gl;
 use crate::renderer::rects::{RectRenderer, RenderRect};
 use crate::renderer::shader::ShaderError;
 
+pub mod cpu;
 pub mod platform;
 pub mod rects;
 mod shader;
@@ -147,7 +148,10 @@ impl Renderer {
             Some(RendererPreference::Glsl3) => (true, true),
             Some(RendererPreference::Gles2) => (false, true),
             Some(RendererPreference::Gles2Pure) => (false, false),
-            None => (shader_version.as_ref() >= "3.3" && !is_gles_context, true),
+            // An additional window can't switch away from the process's GL backend.
+            Some(RendererPreference::Cpu) | None => {
+                (shader_version.as_ref() >= "3.3" && !is_gles_context, true)
+            },
         };
 
         let (text_renderer, rect_renderer) = if use_glsl3 {
@@ -201,31 +205,7 @@ impl Renderer {
         size_info: &SizeInfo,
         glyph_cache: &mut GlyphCache,
     ) {
-        let mut wide_char_spacer = false;
-        let cells = string_chars.enumerate().filter_map(|(i, character)| {
-            let flags = if wide_char_spacer {
-                wide_char_spacer = false;
-                return None;
-            } else if character.width() == Some(2) {
-                // The spacer is always following the wide char.
-                wide_char_spacer = true;
-                Flags::WIDE_CHAR
-            } else {
-                Flags::empty()
-            };
-
-            Some(RenderableCell {
-                point: Point::new(point.line, point.column + i),
-                character,
-                extra: None,
-                flags,
-                bg_alpha: 1.0,
-                fg,
-                bg,
-                underline: fg,
-            })
-        });
-
+        let cells = string_cells(point, fg, bg, string_chars);
         self.draw_cells(size_info, glyph_cache, cells);
     }
 
@@ -347,6 +327,39 @@ impl Renderer {
             TextRendererProvider::Glsl3(renderer) => renderer.resize(size_info),
         }
     }
+}
+
+/// Cells for a string outside of the terminal grid, like the search bar.
+pub fn string_cells(
+    point: Point<usize>,
+    fg: Rgb,
+    bg: Rgb,
+    string_chars: impl Iterator<Item = char>,
+) -> impl Iterator<Item = RenderableCell> {
+    let mut wide_char_spacer = false;
+    string_chars.enumerate().filter_map(move |(i, character)| {
+        let flags = if wide_char_spacer {
+            wide_char_spacer = false;
+            return None;
+        } else if character.width() == Some(2) {
+            // The spacer is always following the wide char.
+            wide_char_spacer = true;
+            Flags::WIDE_CHAR
+        } else {
+            Flags::empty()
+        };
+
+        Some(RenderableCell {
+            point: Point::new(point.line, point.column + i),
+            character,
+            extra: None,
+            flags,
+            bg_alpha: 1.0,
+            fg,
+            bg,
+            underline: fg,
+        })
+    })
 }
 
 struct GlExtensions;

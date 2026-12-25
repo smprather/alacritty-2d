@@ -57,4 +57,7 @@ pub enum RendererPreference {
 
     /// Pure GLES 2 renderer.
     Gles2Pure,
+
+    /// Software renderer for X11 which does not load OpenGL at all.
+    Cpu,
 }

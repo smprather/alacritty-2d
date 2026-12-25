@@ -23,6 +23,8 @@ path = "../alacritty_config"
 version = "0.2.4-dev"
 
 [dependencies]
+vtedraw = { path = "../vtedraw" }
+x11canvas = { path = "../x11canvas" }
 ahash = { version = "0.8.6", features = ["no-rng"] }
 bitflags = "2.2.1"
 clap = { version = "4.2.7", features = ["derive", "env"] }

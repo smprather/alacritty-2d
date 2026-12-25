@@ -23,6 +23,8 @@ use log::info;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
 use winit::event_loop::EventLoop;
 #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
+use winit::platform::x11::EventLoopBuilderExtX11;
+#[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
 use alacritty_terminal::tty;
@@ -59,6 +61,8 @@ use crate::cli::MessageOptions;
 use crate::cli::SocketMessage;
 use crate::cli::{Options, Subcommands};
 use crate::config::UiConfig;
+#[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
+use crate::config::debug::RendererPreference;
 use crate::config::monitor::ConfigMonitor;
 use crate::event::{Event, Processor};
 #[cfg(target_os = "macos")]
@@ -135,7 +139,24 @@ impl Drop for TemporaryFiles {
 /// config change monitor, and runs the main display loop.
 fn alacritty(mut options: Options) -> Result<(), Box<dyn Error>> {
     // Setup winit event loop.
-    let window_event_loop = EventLoop::<Event>::with_user_event().build()?;
+    let mut event_loop_builder = EventLoop::<Event>::with_user_event();
+
+    // The CPU renderer only draws to X11, so use XWayland for it. This has to be decided before
+    // the event loop and logger exist, so the config is read once in advance.
+    #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
+    {
+        let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
+        if (is_set("WAYLAND_DISPLAY") || is_set("WAYLAND_SOCKET")) && is_set("DISPLAY") {
+            // Loading drops invalid `-o` options, which must still be reported below.
+            let overrides = options.config_options.clone();
+            if config::load(&mut options).debug.renderer == Some(RendererPreference::Cpu) {
+                event_loop_builder.with_x11();
+            }
+            *options.config_options = overrides;
+        }
+    }
+
+    let window_event_loop = event_loop_builder.build()?;
 
     // Initialize the logger as soon as possible as to capture output from other subsystems.
     let log_file = logging::initialize(&options, window_event_loop.create_proxy())

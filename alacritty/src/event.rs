@@ -1,7 +1,6 @@
 //! Process window events.
 
 use crate::ConfigMonitor;
-use glutin::config::GetGlConfig;
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::hash_map::Entry;
@@ -95,7 +94,8 @@ pub struct Processor {
     initial_window_error: Option<Box<dyn Error>>,
     windows: HashMap<WindowId, WindowContext, RandomState>,
     proxy: EventLoopProxy<Event>,
-    gl_config: Option<GlutinConfig>,
+    /// Set once the first window exists; the inner value is `None` with the CPU renderer.
+    gl_config: Option<Option<GlutinConfig>>,
     #[cfg(unix)]
     global_ipc_options: ParsedOptions,
     cli_options: CliOptions,
@@ -162,7 +162,7 @@ impl Processor {
             window_options,
         )?;
 
-        self.gl_config = Some(window_context.display.gl_context().config());
+        self.gl_config = Some(window_context.display.gl_config());
         self.windows.insert(window_context.id(), window_context);
 
         Ok(())
@@ -174,7 +174,7 @@ impl Processor {
         event_loop: &ActiveEventLoop,
         options: WindowOptions,
     ) -> Result<(), Box<dyn Error>> {
-        let gl_config = self.gl_config.as_ref().unwrap();
+        let gl_config = self.gl_config.as_ref().unwrap().as_ref();
 
         // Override config with CLI/IPC options.
         let mut config_overrides = options.config_overrides();
@@ -503,7 +503,7 @@ impl ApplicationHandler<Event> for Processor {
             info!("Exiting the event loop");
         }
 
-        match self.gl_config.take().map(|config| config.display()) {
+        match self.gl_config.take().flatten().map(|config| config.display()) {
             #[cfg(not(target_os = "macos"))]
             Some(glutin::display::Display::Egl(display)) => {
                 // Ensure that all the windows are dropped, so the destructors for
