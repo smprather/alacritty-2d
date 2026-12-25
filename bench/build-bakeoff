@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Build a VTE source tree, and xfce4-terminal 1.0.4 against it, natively on this machine.
+
+    bench/build-bakeoff <vte-source-dir> <name>
+    bench/build-bakeoff vte vte084
+    bench/build-bakeoff ~/my-optimised-vte vte084opt
+
+Installs into <root>/<name> (root: --root, else $XTRP_BAKE_ROOT, else /home/claude/work/bake-build):
+bin/xfce4-terminal finds the private libvte in lib/ through its RUNPATH, so the system's libvte is
+never used. The meson options are those of build/build-vte.sh (release, GTK3 only). The sources are
+copied first, so nothing is written into the tree that was given. bake-info.json records what was
+built. See bench/BAKEOFF.md.
+
+Needs: apt-get install meson ninja-build g++ libgtk-3-dev libxfce4ui-2-dev libxfconf-0-dev
+g++-14 libpcre2-dev libgnutls28-dev libfribidi-dev liblz4-dev intltool xfce4-dev-tools
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_ROOT = "/home/claude/work/bake-build"
+WRAPS = ("fast_float-8.1.0.tar.gz", "fmt-12.1.0.tar.gz", "simdutf-8.2.0.tar.gz")
+XFCE_SOURCE = os.path.join(REPO, "xfce4-terminal-1.0.4")
+MARKER = ".xtrp-bake"
+# build/build-vte.sh, apart from the prefix and libdir. Its subprojects are forced so that a
+# distribution's own fmt or simdutf never replaces the versions EL8 builds with.
+MESON_OPTIONS = (
+    "--buildtype=release", "--wrap-mode=nodownload", "--force-fallback-for=fast_float,fmt,simdutf",
+    "-Dgtk3=true", "-Dgtk4=false", "-Dgir=false", "-Dvapi=false", "-Dglade=false", "-Ddocs=false",
+    "-Dapp=false", "-D_systemd=false", "-Da11y=true", "-Dfribidi=true", "-Dgnutls=true", "-Dicu=false",
+)
+# make turns $$ into $, and the backslash keeps the recipe's shell from expanding it.
+LDFLAGS = r"-Wl,-rpath,\$$ORIGIN/../lib -Wl,--enable-new-dtags"
+RUNPATH = "$ORIGIN/../lib"
+# Autotools outputs, oldest first: a copy with other mtimes would make make regenerate them.
+GENERATED = ("aclocal.m4", "configure", "config.h.in", "Makefile.in")
+
+
+class BuildError(RuntimeError):
+    pass
+
+
+def read_pins(text):
+    """{filename: sha256} from SHA256SUMS."""
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            out[parts[1].lstrip("*")] = parts[0]
+    return out
+
+
+def read_sources(text):
+    """{filename: url} from build/sources.txt."""
+    lines = (line.split() for line in text.splitlines() if line.strip() and not line.startswith("#"))
+    return {parts[0]: parts[1] for parts in lines}
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def prepare_prefix(root, name):
+    """An empty <root>/<name>. An earlier build there is removed; anything else is refused."""
+    if not name or name in (".", "..") or os.sep in name:
+        raise BuildError("the name must be a plain directory name, not %r" % name)
+    prefix = os.path.join(os.path.abspath(root), name)
+    if os.path.isdir(prefix) and os.listdir(prefix):
+        if not os.path.exists(os.path.join(prefix, MARKER)):
+            raise BuildError("%s exists and is not a build of this script; not touching it" % prefix)
+        shutil.rmtree(prefix)
+    os.makedirs(prefix, exist_ok=True)
+    with open(os.path.join(prefix, MARKER), "w") as f:
+        f.write("made by bench/build-bakeoff\n")
+    return prefix
+
+
+def copy_vte(source, dest):
+    """Copy a VTE tree without version control, build directories or unpacked subprojects."""
+    def ignore(directory, names):
+        skip = [n for n in names if n in (".git", "_build", "__pycache__")]
+        if os.path.basename(directory) == "subprojects":
+            skip += [n for n in names
+                     if n != "packagefiles" and os.path.isdir(os.path.join(directory, n))]
+        return skip
+    shutil.copytree(source, dest, ignore=ignore, symlinks=True)
+
+
+def git_state(path):
+    """{"commit", "tree", "dirty"} of the files under `path`, or None outside a git checkout."""
+    def git(*args):
+        r = subprocess.run(["git", "-C", path] + list(args), stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, universal_newlines=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+    commit = git("rev-parse", "HEAD")
+    if commit is None:
+        return None
+    return {"commit": commit, "tree": git("rev-parse", "HEAD:./"),
+            "dirty": bool(git("status", "--porcelain", "--", "."))}
+
+
+def run(argv, log, cwd=None, env=None):
+    sys.stderr.write("+ %s\n" % " ".join(argv))
+    sys.stderr.flush()
+    with open(log, "ab") as f:
+        status = subprocess.call(argv, cwd=cwd, env=env, stdout=f, stderr=f)
+    if status != 0:
+        with open(log, "rb") as f:
+            tail = f.read()[-4000:].decode("utf-8", "replace")
+        raise BuildError("%s failed (exit %d); log %s:\n%s" % (argv[0], status, log, tail))
+
+
+def first_line(argv):
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    except OSError:
+        return None
+    lines = r.stdout.strip().splitlines()
+    return lines[0] if lines else None
+
+
+def compiler_env(env, which=shutil.which):
+    """`env` with CC and CXX set to GCC 14 where it is installed, unless CC or CXX is already set:
+    VTE 0.84 uses std::out_ptr, which GCC 13 does not have."""
+    out = dict(env)
+    if not out.get("CC") and not out.get("CXX") and which("g++-14") and which("gcc-14"):
+        out.update(CC="gcc-14", CXX="g++-14")
+    return out
+
+
+def fetch_wraps(log):
+    """The three subproject tarballs in build/cache, verified against SHA256SUMS."""
+    cache = os.path.join(REPO, "build", "cache")
+    with open(os.path.join(REPO, "SHA256SUMS")) as f:
+        pins = read_pins(f.read())
+    with open(os.path.join(REPO, "build", "sources.txt")) as f:
+        urls = read_sources(f.read())
+
+    def good(name):
+        path = os.path.join(cache, name)
+        return os.path.isfile(path) and sha256(path) == pins[name]
+
+    if not all(good(n) for n in WRAPS):
+        try:                        # it also fetches tarballs not needed here, whose sites may be blocked
+            run([os.path.join(REPO, "build", "fetch-sources")], log)
+        except BuildError as e:
+            sys.stderr.write("build/fetch-sources failed; fetching what is needed here (%s)\n"
+                             % str(e).splitlines()[0])
+    os.makedirs(cache, exist_ok=True)
+    for name in WRAPS:
+        if not good(name):
+            part = os.path.join(cache, name + ".part")
+            run(["curl", "-fsSL", "--retry", "3", "-o", part, urls[name]], log)
+            os.rename(part, os.path.join(cache, name))
+        if not good(name):
+            raise BuildError("%s does not match its pin in SHA256SUMS" % name)
+    return cache
+
+
+def build(source, name, root, jobs):
+    source = os.path.abspath(source)
+    if not os.path.isfile(os.path.join(source, "meson.build")):
+        raise BuildError("%s is not a VTE source tree (no meson.build)" % source)
+    prefix = prepare_prefix(root, name)
+    log = os.path.join(prefix, "build.log")
+    cache = fetch_wraps(log)
+    nice = ["nice", "-n", "10"]
+
+    vte_src = os.path.join(prefix, "src", "vte")
+    copy_vte(source, vte_src)
+    packagecache = os.path.join(vte_src, "subprojects", "packagecache")
+    os.makedirs(packagecache, exist_ok=True)
+    for wrap in WRAPS:
+        shutil.copy2(os.path.join(cache, wrap), packagecache)
+    compilers = compiler_env(os.environ)
+    vte_build = os.path.join(prefix, "obj", "vte")
+    run(nice + ["meson", "setup", vte_build, vte_src, "--prefix=" + prefix, "--libdir=lib"]
+        + list(MESON_OPTIONS), log, env=compilers)
+    run(nice + ["ninja", "-C", vte_build, "-j%d" % jobs], log)
+    run(nice + ["ninja", "-C", vte_build, "install"], log)
+
+    xfce_src = os.path.join(prefix, "src", "xfce4-terminal")
+    shutil.copytree(XFCE_SOURCE, xfce_src, symlinks=True)
+    now = datetime.datetime.now().timestamp()
+    for i, generated in enumerate(GENERATED):
+        os.utime(os.path.join(xfce_src, generated), (now + i, now + i))
+    xfce_build = os.path.join(prefix, "obj", "xfce4-terminal")
+    os.makedirs(xfce_build)
+    env = dict(compilers, PKG_CONFIG_PATH=os.path.join(prefix, "lib", "pkgconfig"))
+    run(nice + [os.path.join(xfce_src, "configure"), "--prefix=" + prefix, "LDFLAGS=" + LDFLAGS],
+        log, cwd=xfce_build, env=env)
+    run(nice + ["make", "-j%d" % jobs], log, cwd=xfce_build, env=env)
+    run(nice + ["make", "install"], log, cwd=xfce_build, env=env)
+
+    exe = os.path.join(prefix, "bin", "xfce4-terminal")
+    check_private_vte(exe, prefix)
+    info = {"name": name, "exec": exe, "vte_source": source, "vte_git": git_state(source),
+            "xfce_git": git_state(XFCE_SOURCE), "meson": first_line(["meson", "--version"]),
+            "cxx": first_line([compilers.get("CXX") or "c++", "--version"]),
+            "cxxflags": os.environ.get("CXXFLAGS", ""), "meson_options": list(MESON_OPTIONS),
+            "built": datetime.datetime.now().isoformat()}
+    with open(os.path.join(prefix, "bake-info.json"), "w") as f:
+        json.dump(info, f, indent=1, sort_keys=True)
+    return info
+
+
+def check_private_vte(exe, prefix):
+    """The terminal must carry the RUNPATH and resolve libvte inside its own prefix."""
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    dynamic = subprocess.check_output(["readelf", "-d", exe], universal_newlines=True, env=env)
+    if "[%s]" % RUNPATH not in dynamic:
+        raise BuildError("%s has no RUNPATH %s" % (exe, RUNPATH))
+    resolved = subprocess.check_output(["ldd", exe], universal_newlines=True, env=env)
+    for line in resolved.splitlines():
+        if "libvte" in line:
+            path = os.path.realpath(line.split("=>")[1].split()[0])
+            if not path.startswith(os.path.realpath(prefix) + os.sep):
+                raise BuildError("%s loads %s, not the private libvte" % (exe, path))
+            return
+    raise BuildError("%s does not load libvte at all" % exe)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="bench/build-bakeoff", description=__doc__.split("\n")[0])
+    parser.add_argument("source", help="VTE source directory (with meson.build)")
+    parser.add_argument("name", help="build name, e.g. vte084 or vte084opt")
+    parser.add_argument("--root", default=os.environ.get("XTRP_BAKE_ROOT") or DEFAULT_ROOT)
+    parser.add_argument("-j", "--jobs", type=int, default=2)
+    args = parser.parse_args(argv)
+    try:
+        info = build(args.source, args.name, args.root, args.jobs)
+    except (BuildError, subprocess.CalledProcessError) as e:
+        sys.stderr.write("build-bakeoff: %s\n" % e)
+        return 1
+    print(info["exec"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
