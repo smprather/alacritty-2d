@@ -51,6 +51,23 @@ class XlatTest(XvfbFixture):
         real = xlat.latency(self.display, win, samples=6, region=(0, 0, 40, 20), verify_pixels=True)
         self.assertTrue(all(25.0 <= v <= 55.0 for v in real), real)
 
+    def test_one_key_after_an_untimed_prefix(self):
+        win = self.start_testwin(title="pre", delay_ms=5, rect="20x20")
+        xlat.focus(self.display, win)
+        s = xlat.latency(self.display, win, samples=4, detail=True, key="z", prefix="ctrl+b")
+        # the prefix's own paint is over before the timed key: one paint, after testwin's delay
+        self.assertEqual([x["paints"] for x in s], [1] * 4, s)
+        self.assertTrue(all(5.0 <= x["ms"] < 30.0 and x["inject_s"] > 0 for x in s), s)
+        self.assertEqual(self.stop_testwin(win)["keys"], 12)               # Control, b and z each time
+
+    def test_verify_last_says_when_the_pixels_last_changed(self):
+        # the second paint changes another part of the region; repainting the same colour changes nothing
+        win = self.start_testwin(title="last", delay_ms=5, rect="20x20", second_paint_ms=40)
+        xlat.focus(self.display, win)
+        s = xlat.latency(self.display, win, samples=4, detail=True, region=(0, 0, 100, 200),
+                         verify_pixels=True, verify_last=True)
+        self.assertTrue(all(40.0 <= x["changed_ms"] <= x["done_ms"] < 90.0 for x in s), s)
+
     def test_require_focus_refuses_and_injects_nothing(self):
         win = self.start_testwin(title="tw2", delay_ms=0, rect="10x10")
         other = self.start_testwin(title="other", delay_ms=0, rect="10x10")

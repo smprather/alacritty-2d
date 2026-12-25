@@ -156,14 +156,18 @@ def drag(display, window, x, y, dx, steps, step_ms, quiet_ms=500):
 
 
 def latency(display, window, samples, interval_ms=120, timeout_ms=2000, require_focus=False, region=None,
-            detail=False, verify_pixels=False):
+            detail=False, verify_pixels=False, key=None, prefix=None, verify_last=False):
     """Keypress-to-damage latency per sample, in ms (None when no damage arrived).
 
     `region` (x, y, w, h in window pixels) ignores damage elsewhere; `verify_pixels` then takes the
     first damage after which the region's pixels changed. With `detail`, each sample is
     {"ms", "paints"}: paints > 1 means a separate later paint followed the first damage, so the first
     damage may not have been the echo (unless verify_pixels proved it was). "unchanged" counts the
-    damage events before the sample that verify_pixels found had changed nothing."""
+    damage events before the sample that verify_pixels found had changed nothing.
+
+    `key` replaces the alternating a / BackSpace; `prefix` ("ctrl+b") is typed before each key and not
+    timed. `verify_last` adds "changed_ms", when the region's pixels last changed. Detailed samples also
+    carry "inject_s", the CLOCK_MONOTONIC time of the key."""
     args = ["latency", "--window", window, "--samples", samples,
             "--interval-ms", interval_ms, "--timeout-ms", timeout_ms]
     if require_focus:
@@ -172,6 +176,12 @@ def latency(display, window, samples, interval_ms=120, timeout_ms=2000, require_
         args += ["--region", ",".join(str(int(v)) for v in region)]
     if verify_pixels:
         args.append("--verify-pixels")
+    if verify_last:
+        args.append("--verify-last")
+    if key is not None:
+        args += ["--key", key]
+    if prefix is not None:
+        args += ["--prefix", prefix]
     budget = samples * (interval_ms + timeout_ms) / 1000.0 + 10.0
     try:
         records = run_json(args, display, budget)
@@ -184,6 +194,13 @@ def latency(display, window, samples, interval_ms=120, timeout_ms=2000, require_
         if "i" in r:
             ms = None if r["damage_ns"] is None else (r["damage_ns"] - r["inject_ns"]) / 1e6
             done = None if ms is None else (r["end_ns"] - r["inject_ns"]) / 1e6
-            out.append({"ms": ms, "paints": r.get("paints", 0), "unchanged": r.get("unchanged", 0),
-                        "done_ms": done} if detail else ms)
+            if not detail:
+                out.append(ms)
+                continue
+            sample = {"ms": ms, "paints": r.get("paints", 0), "unchanged": r.get("unchanged", 0),
+                      "done_ms": done, "inject_s": r["inject_ns"] / 1e9}
+            if verify_last:
+                changed = r.get("changed_ns", -1)
+                sample["changed_ms"] = None if changed < 0 else (changed - r["inject_ns"]) / 1e6
+            out.append(sample)
     return out

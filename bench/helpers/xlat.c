@@ -5,7 +5,11 @@
  *   xlat wait-window --title T --timeout-ms N        (exit 3 on timeout)
  *   xlat focus --window W
  *   xlat latency --window W --samples N --interval-ms M --timeout-ms T [--require-focus]
- *                [--region X,Y,W,H [--verify-pixels]] (exit 2 when not focused)
+ *                [--region X,Y,W,H [--verify-pixels [--verify-last]]]
+ *                [--key NAME] [--prefix COMBO]           (exit 2 when not focused)
+ *                             (--key: that key for every sample instead of a, BackSpace; --prefix:
+ *                              e.g. ctrl+b, typed before each key and not timed; --verify-last: also
+ *                              report when the region's pixels last changed)
  *   xlat damage --window W     ({"ready":..} once armed, then rects until SIGTERM/SIGINT)
  *   xlat pick
  *   xlat drag --window W --from X,Y --dx PX --steps N --interval-ms M --timeout-ms QUIET
@@ -363,18 +367,37 @@ static int relevant(const XDamageNotifyEvent *de, const WatchArea *r)
            de->area.y < r->y + r->h && r->y < de->area.y + (int)de->area.height;
 }
 
+typedef struct {
+    KeyCode mod, kc; /* mod 0: none */
+} Combo;
+
+/* "key" or "modifier+key". */
+static Combo parse_combo(Display *dpy, const char *text); /* below, with the key names */
+
+static void press(Display *dpy, Combo c)
+{
+    if (c.mod)
+        XTestFakeKeyEvent(dpy, c.mod, True, CurrentTime);
+    XTestFakeKeyEvent(dpy, c.kc, True, CurrentTime);
+    XTestFakeKeyEvent(dpy, c.kc, False, CurrentTime);
+    if (c.mod)
+        XTestFakeKeyEvent(dpy, c.mod, False, CurrentTime);
+}
+
 /* Per key: the first damage (in `region`, if given) is the sample. Damage keeps being read until the
  * next key is due, and "paints" counts the separate bursts: more than one means the first damage may
  * not be the echo (e.g. a cursor repaint first), which the caller reports instead of trusting it.
  * With `verify` (needs a region), the region is grabbed before each key and the sample is the first
  * damage after which its pixels differ: the spec's pixel check, affordable on a small region. */
 static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, long timeout_ms,
-                        int require_focus, const WatchArea *region, int verify)
+                        int require_focus, const WatchArea *region, int verify, int verify_last,
+                        const char *key, const char *prefix)
 {
     int ev_base, maj, min, evb, errb;
     long i;
     Damage dmg;
     KeyCode keys[2];
+    Combo lead = {0, 0};
     if (!XTestQueryExtension(dpy, &evb, &errb, &maj, &min))
         die("XTEST extension missing");
     if (require_focus && !has_focus(dpy, w)) {
@@ -384,13 +407,22 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
     dmg = damage_on(dpy, w, &ev_base);
     keys[0] = XKeysymToKeycode(dpy, XK_a);
     keys[1] = XKeysymToKeycode(dpy, XK_BackSpace);
+    if (key)
+        keys[0] = keys[1] = parse_combo(dpy, key).kc;
+    if (prefix)
+        lead = parse_combo(dpy, prefix);
     for (i = 0; i < samples && !g_stop; i++) {
-        int64_t t_inject, t_damage = -1, t_last = -1, t_paint = -1, deadline, collect_until;
+        int64_t t_inject, t_damage = -1, t_last = -1, t_paint = -1, t_changed = -1, deadline, collect_until;
         int paints = 0, unchanged = 0;
         KeyCode kc = keys[i % 2];
         XEvent ev;
         XImage *before = NULL;
         Time first_ts = 0;
+        if (prefix) { /* whatever it repaints is over before the timed key */
+            press(dpy, lead);
+            XFlush(dpy);
+            sleep_ns(30000000LL);
+        }
         XSync(dpy, False);
         while (XPending(dpy))
             XNextEvent(dpy, &ev);
@@ -425,8 +457,13 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
             if (t_damage < 0 && verify) {
                 XImage *now = grab(dpy, w, region);
                 int changed = images_differ(before, now);
-                if (now)
+                if (changed && verify_last) {
+                    XDestroyImage(before);
+                    before = now;
+                    t_changed = t;
+                } else if (now) {
                     XDestroyImage(now);
+                }
                 if (!changed) {
                     unchanged++;
                     t_last = t;
@@ -443,6 +480,17 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
                 paints++;
                 t_paint = t;
             }
+            /* Once no more events wait, the newest one is what any change since the last grab is from. */
+            if (verify_last && t > t_damage && !XPending(dpy)) {
+                XImage *now = grab(dpy, w, region);
+                if (now && images_differ(before, now)) {
+                    XDestroyImage(before);
+                    before = now;
+                    t_changed = t;
+                } else if (now) {
+                    XDestroyImage(now);
+                }
+            }
             t_last = t;
         }
         if (t_damage < 0)
@@ -450,8 +498,8 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
                    (long long)t_inject);
         else
             printf("{\"i\":%ld,\"inject_ns\":%lld,\"damage_ns\":%lld,\"paints\":%d,\"last_ns\":%lld,"
-                   "\"unchanged\":%d,\"end_ns\":%lld}\n", i, (long long)t_inject, (long long)t_damage,
-                   paints, (long long)t_paint, unchanged, (long long)t_last);
+                   "\"unchanged\":%d,\"changed_ns\":%lld,\"end_ns\":%lld}\n", i, (long long)t_inject, (long long)t_damage,
+                   paints, (long long)t_paint, unchanged, (long long)t_changed, (long long)t_last);
         if (before)
             XDestroyImage(before);
         sleep_ns(t_inject + (int64_t)interval_ms * 1000000LL - now_ns());
@@ -618,6 +666,25 @@ static const char *modifier_keysym(const char *name)
         return "ISO_Level3_Shift";
     fprintf(stderr, "xlat: unknown modifier %s\n", name);
     exit(1);
+}
+
+static Combo parse_combo(Display *dpy, const char *text)
+{
+    char name[64];
+    char *key;
+    Combo c = {0, 0};
+    if (strlen(text) >= sizeof name)
+        die("key name too long");
+    strcpy(name, text);
+    key = strchr(name, '+');
+    if (key) {
+        *key++ = '\0';
+        c.mod = keycode_for(dpy, modifier_keysym(name));
+    } else {
+        key = name;
+    }
+    c.kc = keycode_for(dpy, key);
+    return c;
 }
 
 /* Each comma-separated key: its "+"-joined modifiers down, the key down and up, the modifiers up in
@@ -787,7 +854,8 @@ int main(int argc, char **argv)
 {
     const char *mode, *title = NULL, *keys = NULL, *script = NULL, *out = NULL;
     long window = 0, samples = 40, interval_ms = 120, timeout_ms = 2000;
-    int require_focus = 0, verify = 0, i, rc;
+    int require_focus = 0, verify = 0, verify_last = 0, i, rc;
+    const char *key = NULL, *prefix = NULL;
     int from_x = 0, from_y = 0;
     long dx = 0, steps = 0;
     WatchArea region = {0, 0, 0, 0, 0};
@@ -846,6 +914,16 @@ int main(int argc, char **argv)
             require_focus = 1;
         } else if (strcmp(a, "--verify-pixels") == 0) {
             verify = 1;
+        } else if (strcmp(a, "--verify-last") == 0) {
+            verify_last = 1;
+        } else if (strcmp(a, "--key") == 0 || strcmp(a, "--prefix") == 0) {
+            if (!v)
+                die("missing value for --key or --prefix");
+            if (a[2] == 'k')
+                key = v;
+            else
+                prefix = v;
+            i++;
         } else if (strcmp(a, "--region") == 0) {
             if (!v || sscanf(v, "%d,%d,%d,%d", &region.x, &region.y, &region.w, &region.h) != 4 ||
                 region.w <= 0 || region.h <= 0)
@@ -879,7 +957,10 @@ int main(int argc, char **argv)
             die("latency needs --window");
         if (verify && !region.on)
             die("--verify-pixels needs --region");
-        rc = mode_latency(dpy, (Window)window, samples, interval_ms, timeout_ms, require_focus, &region, verify);
+        if (verify_last && !verify)
+            die("--verify-last needs --verify-pixels");
+        rc = mode_latency(dpy, (Window)window, samples, interval_ms, timeout_ms, require_focus, &region, verify,
+                          verify_last, key, prefix);
     } else if (strcmp(mode, "drag") == 0) {
         if (!window || steps <= 0)
             die("drag needs --window, --from, --dx and --steps");
