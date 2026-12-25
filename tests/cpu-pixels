@@ -134,6 +134,7 @@ class Side:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ALACRITTY", "WAYLAND", "XDG_", "TMUX"))}
         if self.command:
             env["TERM"] = "xterm-256color"
+        env.setdefault("RUST_BACKTRACE", "1")
         env.update(DISPLAY=self.name, HOME=str(self.work), WINIT_X11_SCALE_FACTOR="1", LANG="C.UTF-8")
         if full:
             env["ALACRITTY_CPU_FULL_REPAINT"] = "1"
@@ -1147,9 +1148,10 @@ def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, without)
         result = run(binary, case["options"], case["ops"], work)
         if result:
             click.echo(f"step {result[0]}: {save(out / 'replay', case['options'], case['ops'], result)}")
+            click.echo(f"logs in {work}")
         else:
             click.echo("identical")
-        shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(work, ignore_errors=True)
         sys.exit(bool(result))
 
     if ":" in seeds:
