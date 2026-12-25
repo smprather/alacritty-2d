@@ -11,11 +11,12 @@ import os
 import resource
 import subprocess
 import tempfile
+import time
 
 import numpy as np
 from PIL import Image
 
-from fontstudy import common, fonts, transports
+from fontstudy import common, fonts, run, transports
 from xtrp import workloads, xlat
 from xtrp.display import XServer
 
@@ -50,6 +51,8 @@ def capture(out, grids, log):
             transport = transports.Vnc(*common.SCREEN[mode])
             transport.display = transport.term_display = xs.display
             for scene, workload, keys in SCENES:
+                while os.path.exists(common.FLAG):      # others are timing
+                    time.sleep(5)
                 if mode == "grid":
                     common.set_grid()
                 else:
@@ -149,7 +152,8 @@ def encode(out, log):
     todo = [j for j in jobs() if "%s-%s" % j not in results]
     while todo:
         with common.timed(log):
-            for _ in range(12):
+            began = time.monotonic()
+            while time.monotonic() - began < run.SLICE_S:
                 if not todo:
                     break
                 mode, name = todo.pop(0)
@@ -167,6 +171,8 @@ def encode(out, log):
                 with open(path, "w") as f:
                     json.dump(results, f, indent=1, sort_keys=True)
                 log("encoded %s %s" % (mode, name))
+        if todo:
+            time.sleep(run.GAP_S)
     if crops:                       # decoded text, 4x, to judge readability by eye
         h, w = crops[0][2].shape[:2]
         sheet = Image.new("RGB", (w * 4 * 2, (h * 4 + 4) * ((len(crops) + 1) // 2)), (90, 90, 90))

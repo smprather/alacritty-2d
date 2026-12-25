@@ -94,27 +94,94 @@ def session(transport, cfg, command_of, mode, settle=True):
         yield s
 
 
-def busy_fraction(seconds=3.0):
-    from xtrp import bakeoff
-    return bakeoff.machine_load(seconds)["busy"]
-
-
 FLAG = "/tmp/BENCH_RUNNING"
+FOREIGN_LIMIT = 0.05         # of all CPUs: a timed run with more than this from other processes is repeated
+_TICK = float(os.sysconf("SC_CLK_TCK"))
+
+
+def _processes():
+    """{pid: (ppid, starttime, CPU ticks with reaped children, command line)}."""
+    out = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            with open("/proc/%s/cmdline" % name, "rb") as f:
+                cmd = f.read()
+        except OSError:
+            continue
+        ticks = int(fields[11]) + int(fields[12])
+        if name != "1":                       # init reaps orphans, ours among them
+            ticks += int(fields[13]) + int(fields[14])
+        out[int(name)] = (int(fields[1]), int(fields[19]), ticks, cmd)
+    return out
+
+
+def _own(table):
+    """This process, everything it started, and the private tmux servers (they reparent to init)."""
+    children = {}
+    for pid, row in table.items():
+        children.setdefault(row[0], []).append(pid)
+    todo = [os.getpid()] + [p for p, row in table.items() if b"tmux" in row[3][:40] and b"xtrp-" in row[3]]
+    own = set()
+    while todo:
+        pid = todo.pop()
+        if pid not in own:
+            own.add(pid)
+            todo += children.get(pid, [])
+    return own
+
+
+class Foreign(object):
+    """CPU used by processes that are not this study's, between construction and fraction()."""
+
+    def __init__(self):
+        self.table, self.t = _processes(), time.monotonic()
+
+    def fraction(self):
+        now, t = _processes(), time.monotonic()
+        own = _own(now)
+        ticks = 0
+        for pid, row in now.items():
+            if pid not in own:
+                before = self.table.get(pid)
+                ticks += max(0, row[2] - (before[2] if before and before[1] == row[1] else 0))
+        return ticks / _TICK / max(1e-3, t - self.t) / os.cpu_count()
+
+
+def wait_foreign_idle(seconds=120.0):
+    """Wait until other processes use less than the limit; returns what they use."""
+    deadline = time.monotonic() + seconds
+    while True:
+        probe = Foreign()
+        time.sleep(1.0)
+        busy = probe.fraction()
+        if busy <= FOREIGN_LIMIT or time.monotonic() > deadline:
+            return busy
 
 
 @contextlib.contextmanager
 def timed(log):
-    """Hold the flag other agents watch, after waiting up to 5 minutes for the CPUs to be idle."""
-    open(FLAG, "w").close()
-    try:
-        deadline = time.monotonic() + 300
-        busy = busy_fraction()
-        while busy > 0.10 and time.monotonic() < deadline:
+    """Hold the flag other agents watch: take it only when nobody else has it, then wait up to
+    5 minutes for the CPUs to be idle."""
+    while True:
+        try:
+            fd = os.open(FLAG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
             time.sleep(5)
-            busy = busy_fraction()
-        log("flag up; %.0f%% of CPUs busy before timing" % (100 * busy))
+    os.write(fd, b"font-study %d\n" % os.getpid())
+    os.close(fd)
+    try:
+        busy = wait_foreign_idle(300)
+        log("flag up; %.0f%% of CPUs used by others before timing" % (100 * busy))
         yield busy
     finally:
         with contextlib.suppress(OSError):
-            os.unlink(FLAG)
+            with open(FLAG) as f:
+                mine = f.read().startswith("font-study %d" % os.getpid())
+            if mine:
+                os.unlink(FLAG)
         log("flag down")
