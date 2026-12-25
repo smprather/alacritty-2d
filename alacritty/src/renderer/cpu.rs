@@ -6,12 +6,10 @@
 //! is still wrong gets painted and sent to the window. Terminal damage isn't
 //! needed for any of that.
 
-use std::collections::HashMap;
 use std::env;
 use std::ops::{Range, RangeInclusive};
 use std::time::Instant;
 
-use ahash::RandomState;
 use log::{Level, debug, error, log_enabled, trace};
 use winit::raw_window_handle::RawWindowHandle;
 
@@ -23,7 +21,7 @@ use crate::display::SizeInfo;
 use crate::display::color::Rgb;
 use crate::display::content::RenderableCell;
 use crate::renderer::Error;
-use crate::renderer::cpu_diff::{self, Key};
+use crate::renderer::cpu_diff::{self, ANCHORED, Key, UNKNOWN};
 use crate::renderer::rects::RenderRect;
 
 /// Frames the server may be behind before drawing is put off. One is normal, and
@@ -32,19 +30,8 @@ const MAX_FRAMES_PENDING: usize = 2;
 
 /// Glyphs whose fill patterns are anchored to the window instead of the cell, so
 /// their pixels change when moved. See `MinifontCache::draw_graphic`.
-const ANCHORED: [RangeInclusive<char>; 2] = ['\u{1fb95}'..='\u{1fb99}', '\u{1cc40}'..='\u{1cc47}'];
-
-/// The patterns repeat every this many pixels.
-const PATTERN_PERIOD: i32 = 8;
-
-/// Marks the ids of cells with such a glyph.
-const ANCHORED_ID: u32 = 1 << 31;
-
-/// Marks the ids of stacks which reach beyond one line.
-const STACK_ID: u32 = 1 << 30;
-
-/// Forget all ids once this many have been handed out.
-const MAX_IDS: usize = 1 << 17;
+const ANCHORED_CHARS: [RangeInclusive<char>; 2] =
+    ['\u{1fb95}'..='\u{1fb99}', '\u{1cc40}'..='\u{1cc47}'];
 
 /// CPU drawing state of one window.
 pub struct CpuRenderer {
@@ -66,12 +53,9 @@ pub struct CpuRenderer {
     /// What everything but the cells was, for the content of the back pixmap.
     look: Option<Look>,
 
-    /// Short names for cells, to compare them quickly.
-    ids: Ids,
-
     /// What each unit of the back pixmap shows: the padding around the grid and
-    /// the cells. `None` must be repainted.
-    shown: Vec<Option<Key>>,
+    /// the cells. [`UNKNOWN`] units must be repainted.
+    shown: Vec<Key>,
 }
 
 /// Everything besides cells which changes the pixels of a frame.
@@ -97,123 +81,86 @@ enum Overlay {
     Rects(Vec<RenderRect>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Glyph {
-    character: char,
-    flags: Flags,
-    fg: [u8; 3],
-    bg: [u8; 3],
-    underline: [u8; 3],
-    bg_alpha: u32,
-    zerowidth: Vec<char>,
-    /// The second column of a wide character.
-    tail: bool,
+/// Mix a word into a hash.
+fn mix(hash: u64, word: u64) -> u64 {
+    let product = u128::from(hash ^ word) * u128::from(0x9e37_79b9_7f4a_7c15_u64);
+    product as u64 ^ (product >> 64) as u64
 }
 
-impl Glyph {
-    fn new(cell: &RenderableCell) -> Self {
-        Self {
-            character: cell.character,
-            flags: cell.flags,
-            fg: channels(cell.fg),
-            bg: channels(cell.bg),
-            underline: channels(cell.underline),
-            bg_alpha: cell.bg_alpha.to_bits(),
-            zerowidth: cell
-                .extra
-                .as_ref()
-                .and_then(|extra| extra.zerowidth.clone())
-                .unwrap_or_default(),
-            tail: false,
+/// Hash of everything in a cell which changes its pixels.
+fn glyph_hash(cell: &RenderableCell) -> u64 {
+    let rgb = |c: Rgb| u64::from(c.r) << 16 | u64::from(c.g) << 8 | u64::from(c.b);
+    let text = u64::from(cell.character) | u64::from(cell.flags.bits()) << 32;
+    let colors = rgb(cell.fg) | rgb(cell.bg) << 24;
+    let rest = rgb(cell.underline) | u64::from(cell.bg_alpha.to_bits()) << 24;
+
+    let mut hash = mix(mix(mix(1, text), colors), rest);
+    if let Some(zerowidth) = cell.extra.as_ref().and_then(|extra| extra.zerowidth.as_ref()) {
+        for &c in zerowidth {
+            hash = mix(hash, u64::from(c));
+        }
+    }
+
+    let anchored = ANCHORED_CHARS.iter().any(|range| range.contains(&cell.character));
+    hash & !ANCHORED | if anchored { ANCHORED } else { 0 }
+}
+
+/// The hashes of one line's units. 0 is an empty cell.
+fn line_hashes(row: &[RenderableCell], line: &mut [u64]) {
+    for cell in row {
+        // Unit 0 is the left padding.
+        let unit = cell.point.column.0 + 1;
+        if unit + 1 >= line.len() {
+            break;
+        }
+        let hash = glyph_hash(cell);
+        line[unit] = hash;
+        if cell.flags.contains(Flags::WIDE_CHAR) && unit + 2 < line.len() {
+            // The second column. A spacer with its own colors, like below the cursor,
+            // follows and replaces this.
+            line[unit + 1] = mix(hash, 2) & !ANCHORED | hash & ANCHORED;
         }
     }
 }
 
-fn channels(color: Rgb) -> [u8; 3] {
-    [color.r, color.g, color.b]
+/// Hash of up to three things next to each other, keeping their anchored bits.
+fn combine([a, b, c]: [u64; 3]) -> u64 {
+    mix(mix(mix(3, a), b), c) & !ANCHORED | (a | b | c) & ANCHORED
 }
 
-/// Numbers for cells, and for stacks of vertically adjacent cells. 0 is empty.
-#[derive(Default)]
-struct Ids {
-    glyphs: HashMap<Glyph, u32, RandomState>,
-    stacks: HashMap<[u32; 3], u32, RandomState>,
-}
-
-impl Ids {
-    fn full(&self) -> bool {
-        self.glyphs.len() > MAX_IDS || self.stacks.len() > MAX_IDS
+/// The keys of all units, band by band.
+fn unit_keys(layout: &Layout, rows: &[&[RenderableCell]]) -> Vec<Key> {
+    let units = layout.units();
+    let mut lines = vec![0; rows.len() * units];
+    for (row, line) in rows.iter().zip(lines.chunks_mut(units)) {
+        line_hashes(row, line);
     }
+    let empty = vec![0; units];
 
-    fn glyph(&mut self, glyph: Glyph) -> u32 {
-        let anchored = ANCHORED.iter().any(|range| range.contains(&glyph.character));
-        let next = self.glyphs.len() as u32 + 1;
-        let next = if anchored { next | ANCHORED_ID } else { next };
-        *self.glyphs.entry(glyph).or_insert(next)
-    }
+    let mut keys = Vec::with_capacity(layout.bands() * units);
+    let mut stacks = vec![0; units + 2];
+    for band in 0..layout.bands() {
+        let line = |line: Option<usize>| {
+            line.filter(|&line| line < rows.len())
+                .map_or(&empty[..], |line| &lines[line * units..(line + 1) * units])
+        };
+        // The line of this band, and those whose text reaches into it.
+        let own = line(band.checked_sub(1));
+        let above = line(band.checked_sub(2).filter(|_| layout.overflow_bottom > 0));
+        let below = line(Some(band).filter(|_| layout.overflow_top > 0));
 
-    fn stack(&mut self, stack: [u32; 3]) -> u32 {
-        // Without neighbours the cell's own id says it all, which saves a lookup.
-        if let [0, own, 0] = stack {
-            return own;
+        for unit in 0..units {
+            // Without neighbours the cell's own hash says it all.
+            stacks[unit + 1] = match [above[unit], own[unit], below[unit]] {
+                [0, own, 0] => own,
+                stack => combine(stack),
+            };
         }
-        let anchored = stack.iter().fold(0, |bits, id| bits | (id & ANCHORED_ID));
-        let next = (self.stacks.len() as u32 + 1) | STACK_ID | anchored;
-        *self.stacks.entry(stack).or_insert(next)
+        // The lowest bit keeps keys from being UNKNOWN.
+        keys.extend(stacks.windows(3).map(|w| combine([w[0], w[1], w[2]]) | 1));
     }
 
-    /// The ids of one line's units.
-    fn line(&mut self, row: &[RenderableCell], units: usize) -> Vec<u32> {
-        let mut line = vec![0; units];
-        for cell in row {
-            // Unit 0 is the left padding.
-            let unit = cell.point.column.0 + 1;
-            if unit + 1 >= units {
-                break;
-            }
-            let mut glyph = Glyph::new(cell);
-            line[unit] = self.glyph(glyph.clone());
-            if cell.flags.contains(Flags::WIDE_CHAR) && unit + 2 < units {
-                // A spacer with its own colors, like below the cursor, follows and replaces this.
-                glyph.tail = true;
-                line[unit + 1] = self.glyph(glyph);
-            }
-        }
-        line
-    }
-
-    /// The keys of all units, band by band.
-    fn keys(&mut self, layout: &Layout, rows: &[&[RenderableCell]]) -> Vec<Key> {
-        let units = layout.units();
-        let lines: Vec<_> = rows.iter().map(|row| self.line(row, units)).collect();
-
-        let mut keys = Vec::with_capacity(layout.bands() * units);
-        let mut stacks = vec![0; units];
-        for band in 0..layout.bands() {
-            let line = |line: Option<usize>| line.and_then(|line| lines.get(line));
-            // The line of this band, and those whose text reaches into it.
-            let own = line(band.checked_sub(1));
-            let above = line(band.checked_sub(2).filter(|_| layout.overflow_bottom > 0));
-            let below = line(Some(band).filter(|_| layout.overflow_top > 0));
-
-            for (unit, stack) in stacks.iter_mut().enumerate() {
-                let at = |line: Option<&Vec<u32>>| line.map_or(0, |line| line[unit]);
-                *stack = self.stack([at(above), at(own), at(below)]);
-            }
-            keys.extend((0..units).map(|unit| {
-                let at = |unit: Option<usize>| {
-                    unit.and_then(|unit| stacks.get(unit)).copied().unwrap_or(0)
-                };
-                [at(unit.checked_sub(1)), at(Some(unit)), at(Some(unit + 1))]
-            }));
-        }
-
-        keys
-    }
-}
-
-fn movable(key: &Key, dy: i32) -> bool {
-    dy % PATTERN_PERIOD == 0 || key.iter().all(|id| id & ANCHORED_ID == 0)
+    keys
 }
 
 /// Where things are in the window, in pixels.
@@ -305,7 +252,6 @@ impl CpuRenderer {
             force_full: env::var_os("ALACRITTY_CPU_FULL_REPAINT").is_some_and(|v| v == "1"),
             frame: None,
             look: None,
-            ids: Ids::default(),
             shown: Vec::new(),
         };
 
@@ -531,11 +477,7 @@ impl CpuRenderer {
             }
         }
 
-        if self.ids.full() {
-            self.ids = Ids::default();
-            self.shown.clear();
-        }
-        let new = self.ids.keys(&layout, &rows);
+        let new = unit_keys(&layout, &rows);
 
         let mut overlaid = vec![false; new.len()];
         for overlay in &frame.overlays {
@@ -567,7 +509,7 @@ impl CpuRenderer {
         };
         let full = self.force_full || self.look != Some(look) || self.shown.len() != new.len();
         if full {
-            self.shown = vec![None; new.len()];
+            self.shown = vec![UNKNOWN; new.len()];
             self.look = Some(look);
         }
 
@@ -579,9 +521,7 @@ impl CpuRenderer {
             let fits = ((height - layout.top).max(0) / cell_height) as usize;
             let grid = 1..1 + layout.lines.min(fits);
             let diff = cpu_diff::Frame { width: units, new: &new, overlaid: &overlaid };
-            copies = cpu_diff::find_copies(&mut self.shown, &diff, grid, |key, shift| {
-                movable(key, shift as i32 * cell_height)
-            });
+            copies = cpu_diff::find_copies(&mut self.shown, &diff, grid, cell_height);
         }
 
         let mut moved = 0;
@@ -603,13 +543,17 @@ impl CpuRenderer {
             });
             if let Err(err) = result {
                 debug!("Error scrolling: {err}");
-                self.shown.fill(None);
+                self.shown.fill(UNKNOWN);
             }
         }
 
-        let repaint: Vec<bool> = (0..new.len())
-            .map(|i| overlaid[i] || self.shown[i] != Some(new[i]))
+        let mut repaint: Vec<bool> = (0..new.len())
+            .map(|i| overlaid[i] || self.shown[i] != new[i])
             .collect();
+        // With most of the window changed, one rectangle is cheaper than many.
+        if repaint.iter().filter(|&&unit| unit).count() * 3 > repaint.len() * 2 {
+            repaint.fill(true);
+        }
 
         let mut painted = 0;
         for (bands, columns) in cpu_diff::rectangles(&repaint, units) {
@@ -671,7 +615,7 @@ impl CpuRenderer {
         }
 
         for ((shown, key), &overlaid) in self.shown.iter_mut().zip(new).zip(&overlaid) {
-            *shown = (!overlaid).then_some(key);
+            *shown = if overlaid { UNKNOWN } else { key };
         }
 
         let Some(canvas) = &mut self.canvas else { return };
@@ -1155,8 +1099,7 @@ mod tests {
 
         // Bands whose first column differs after changing the first line.
         let differing = |layout: &Layout| {
-            let mut ids = Ids::default();
-            let (a, b) = (ids.keys(layout, &rows), ids.keys(layout, &changed));
+            let (a, b) = (unit_keys(layout, &rows), unit_keys(layout, &changed));
             let units = layout.units();
             (0..layout.bands()).filter(|i| a[i * units + 1] != b[i * units + 1]).collect::<Vec<_>>()
         };
@@ -1173,12 +1116,110 @@ mod tests {
         let mut after = row("abcdef");
         after[3].character = 'z';
 
-        let mut ids = Ids::default();
-        let a = ids.keys(&layout, &[&before]);
-        let b = ids.keys(&layout, &[&after]);
+        let a = unit_keys(&layout, &[&before]);
+        let b = unit_keys(&layout, &[&after]);
         let units = layout.units();
         let differing: Vec<_> = (0..units).filter(|&i| a[units + i] != b[units + i]).collect();
         assert_eq!(differing, [3, 4, 5]);
+    }
+
+    /// Time spent finding out what to copy and paint: median and worst of many frames.
+    ///
+    ///     cargo test --release -p alacritty matching_time -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn matching_time() {
+        // Text for line `n` of pane `pane`, different for every kind of worst case.
+        let numbered = |pane: usize, n: usize, width: usize| -> String {
+            format!("{pane} {n:08} the quick brown fox jumps over the lazy dog ")
+                .chars()
+                .cycle()
+                .take(width)
+                .collect()
+        };
+        let repetitive = |pane: usize, n: usize, width: usize| -> String {
+            "ab  ".chars().cycle().skip((n + pane) % 3).take(width).collect()
+        };
+        let noise = |pane: usize, n: usize, width: usize| -> String {
+            let mut state = (pane * 7919 + n * 104729 + 1) as u64;
+            (0..width)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    char::from(b'!' + (state >> 40) as u8 % 90)
+                })
+                .collect()
+        };
+
+        for (columns, lines) in [(192, 56), (400, 100)] {
+            // Six panes, two columns of three, moving by `speeds`.
+            let screen = |text: &dyn Fn(usize, usize, usize) -> String, speeds: [usize; 6]| {
+                (0..lines)
+                    .map(|line| {
+                        let pane = line * 3 / lines;
+                        let left = text(pane, line + speeds[pane], columns / 2 - 1);
+                        let right = text(pane + 3, line + speeds[pane + 3], columns / 2);
+                        row(&format!("{left}|{right}"))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let layout = Layout {
+                width: columns as i32 * 9 + 6,
+                height: lines as i32 * 18 + 10,
+                left: 3,
+                top: 5,
+                cell_width: 9,
+                cell_height: 18,
+                columns,
+                lines,
+                overflow_top: 1,
+                overflow_bottom: 1,
+            };
+
+            let still = [0; 6];
+            let cases = [
+                ("nothing changed", screen(&numbered, still), screen(&numbered, still)),
+                ("layout switch", screen(&numbered, still), screen(&noise, still)),
+                ("all panes flood", screen(&numbered, still), screen(&numbered, [97; 6])),
+                ("six speeds", screen(&numbered, still), screen(&numbered, [1, 2, 3, 4, 5, 6])),
+                ("repetitive", screen(&repetitive, still), screen(&repetitive, [1, 2, 1, 2, 1, 2])),
+                ("noise scrolling", screen(&noise, still), screen(&noise, [1, 2, 3, 4, 5, 6])),
+            ];
+
+            for (name, old, new) in cases {
+                let old: Vec<_> = old.iter().map(Vec::as_slice).collect();
+                let new: Vec<_> = new.iter().map(Vec::as_slice).collect();
+                let shown = unit_keys(&layout, &old);
+                let overlaid = vec![false; shown.len()];
+
+                let (mut key_times, mut diff_times) = (Vec::new(), Vec::new());
+                let (mut copies, mut paint) = (0, 0);
+                for _ in 0..101 {
+                    let start = Instant::now();
+                    let keys = unit_keys(&layout, &new);
+                    key_times.push(start.elapsed().as_micros());
+
+                    let mut shown = shown.clone();
+                    let start = Instant::now();
+                    let frame =
+                        cpu_diff::Frame { width: layout.units(), new: &keys, overlaid: &overlaid };
+                    let found = cpu_diff::find_copies(&mut shown, &frame, 1..1 + lines, 18);
+                    let repaint: Vec<_> =
+                        keys.iter().zip(&shown).map(|(key, old)| key != old).collect();
+                    let rects = cpu_diff::rectangles(&repaint, layout.units());
+                    diff_times.push(start.elapsed().as_micros());
+                    copies = found.len();
+                    paint = repaint.iter().filter(|&&unit| unit).count();
+                    assert!(rects.len() <= paint);
+                }
+                key_times.sort_unstable();
+                diff_times.sort_unstable();
+                println!(
+                    "{columns}x{lines} {name:16} keys {:5}/{:5} us, matching {:5}/{:5} us \
+                     (median/worst), {copies} copies, {paint} units to paint",
+                    key_times[50], key_times[100], diff_times[50], diff_times[100],
+                );
+            }
+        }
     }
 
     #[test]

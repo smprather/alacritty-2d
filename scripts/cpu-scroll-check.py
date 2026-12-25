@@ -117,7 +117,9 @@ class Side:
             "file": "".join(f"{i:4} {'word ' * (i % 9)}\n" for i in range(1, 200)),
             # A status line without the time, which would differ between the sides.
             "tmux.conf": "set -g status-right ''\nset -g status-left 'S '\n"
-                         "set -g automatic-rename off\n",
+                         "set -g automatic-rename off\n"
+                         # Without the position and time, which can differ too.
+                         "bind-key [ copy-mode -H\n",
         }
         for file, text in files.items():
             with open(os.path.join(self.dir, file), "w") as out:
