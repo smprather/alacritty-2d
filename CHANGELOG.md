@@ -18,6 +18,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 ### Added
 
 - macOS window menu and associated key bindings
+- `cpu` value for `debug.renderer`, a software renderer for X11 which doesn't use OpenGL
 
 ### Fixed
 
