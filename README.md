@@ -1,3 +1,16 @@
+> [!NOTE]
+> **alacritty-2d** is an experimental fork of [Alacritty](https://github.com/alacritty/alacritty),
+> not affiliated with the Alacritty project. It adds a CPU renderer for X11 built on VTE's
+> Cairo/Pango drawing code, for machines without a GPU that are used through remote desktops
+> (TigerVNC, NoMachine). It uses no OpenGL when `[debug] renderer = "cpu"` is set.
+>
+> Status: work in progress. The two libraries, `vtedraw/` and `x11canvas/`, work on their own;
+> the terminal does not use them yet. See [`vtedraw/CONTRACT.md`](vtedraw/CONTRACT.md).
+>
+> `vtedraw/vte/` holds unmodified files from VTE 0.84.2 (LGPL-3.0-or-later; see the `COPYING`
+> files there). Everything else keeps Alacritty's Apache-2.0/MIT terms. Report bugs in this
+> fork here, not upstream.
+
 <p align="center">
     <img width="200" alt="Alacritty Logo" src="https://raw.githubusercontent.com/alacritty/alacritty/master/extra/logo/compat/alacritty-term%2Bscanlines.png">
 </p>
