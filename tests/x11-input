@@ -1,0 +1,575 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["python-xlib", "pillow"]
+# ///
+"""Drive keyboard, pointer, focus and clipboard through the terminal and check what arrives.
+
+The server is one of
+  nxagent  nxagent inside an Xvfb, which has XInput 1 only; input goes through the Xvfb
+  xvfb     Xvfb, XInput 2
+  xvnc     Xvnc, XInput 2
+so that the same checks cover winit's core event fallback and its XInput 2 path.
+--hide takes an extension away from the terminal, which no real server allows for
+XInput: "--server xvfb --hide XInputExtension" runs the fallback with Xorg's events.
+Needs xdotool, xclip, setxkbmap and tmux.
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def probe(fifo, log):
+    """Run inside the terminal: print what arrives on the fifo, record what is typed."""
+    import select
+    import tty
+
+    tty.setraw(0)
+    pipe = os.open(fifo, os.O_RDWR)
+    with open(log, "ab", buffering=0) as out:
+        while True:
+            for fd in select.select([0, pipe], [], [])[0]:
+                data = os.read(fd, 65536)
+                if fd == 0:
+                    out.write(data)
+                else:
+                    os.write(1, data)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--probe"]:
+    probe(*sys.argv[2:4])
+    sys.exit()
+
+import re
+import socket
+import struct
+import threading
+
+from PIL import Image, ImageChops
+from Xlib import X, display
+
+ROOT = Path(__file__).resolve().parent.parent
+SCREEN = (1280, 800)
+
+
+class Hider:
+    """A display which relays to another one, but denies having some extensions."""
+
+    def __init__(self, target, hidden):
+        # MIT-SHM passes file descriptors, which this relay doesn't.
+        self.hidden = {name.encode() for name in hidden} | {b"MIT-SHM"}
+        self.target = "/tmp/.X11-unix/X" + target[1:]
+        number = next(n for n in range(400, 600) if not Path(f"/tmp/.X11-unix/X{n}").exists())
+        self.name, self.path = f":{number}", f"/tmp/.X11-unix/X{number}"
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(self.path)
+        self.listener.listen(16)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            server = socket.socket(socket.AF_UNIX)
+            server.connect(self.target)
+            denied = set()
+            for source, sink, step in ((client, server, self._requests), (server, client, self._replies)):
+                threading.Thread(target=step, args=(source.makefile("rb"), sink, denied), daemon=True).start()
+
+    def _requests(self, source, sink, denied):
+        head = source.read(12)
+        name, data = struct.unpack_from("<HH", head, 6)
+        sink.sendall(head + source.read((name + 3) // 4 * 4 + (data + 3) // 4 * 4))
+        sequence = 0
+        while head := source.read(4):
+            length = struct.unpack_from("<H", head, 2)[0]
+            if length == 0:
+                head += source.read(4)
+                length = struct.unpack_from("<I", head, 4)[0]
+            request = head + source.read(length * 4 - len(head))
+            sequence = (sequence + 1) & 0xFFFF
+            if request[0] == 98 and request[8 : 8 + struct.unpack_from("<H", request, 4)[0]] in self.hidden:
+                denied.add(sequence)
+            sink.sendall(request)
+        sink.shutdown(socket.SHUT_WR)
+
+    def _replies(self, source, sink, denied):
+        head = source.read(8)
+        sink.sendall(head + source.read(struct.unpack_from("<H", head, 6)[0] * 4))
+        while packet := source.read(32):
+            kind, sequence = packet[0], struct.unpack_from("<H", packet, 2)[0]
+            if kind == 1 or kind & 0x7F == 35:
+                packet += source.read(struct.unpack_from("<I", packet, 4)[0] * 4)
+            if kind == 1 and sequence in denied:
+                denied.discard(sequence)
+                packet = packet[:8] + b"\0" + packet[9:]
+            try:
+                sink.sendall(packet)
+            except OSError:
+                return
+
+    def close(self):
+        self.listener.close()
+        os.unlink(self.path)
+
+
+class Server:
+    """The X server under test, plus the one its screen and input devices are on."""
+
+    def __init__(self, kind, work, hide=()):
+        self.kind = kind
+        self.procs = []
+        self.hider = None
+        if kind == "xvnc":
+            self.outer = self.name = self._start(["Xvnc", "-SecurityTypes", "None"], "-geometry", "%dx%d" % SCREEN)
+        else:
+            self.outer = self.name = self._start(["Xvfb"], "-screen", "0", "%dx%dx24" % SCREEN)
+        # A layout with an AltGr level which types like "us" otherwise.
+        subprocess.run(["setxkbmap", "-layout", "us", "-variant", "altgr-intl"], env=dict(os.environ, DISPLAY=self.outer), check=True, timeout=20)
+        if kind == "nxagent":
+            env = dict(os.environ, DISPLAY=self.outer, HOME=str(work))
+            number = next(n for n in range(200, 400) if not Path(f"/tmp/.X11-unix/X{n}").exists())
+            self.name = f":{number}"
+            self.log = work / "nxagent.log"
+            with self.log.open("wb") as log:
+                self._spawn(["nxagent", "-ac", "-keyboard", "clone", "-nolisten", "tcp", "-geometry", "%dx%d+0+0" % SCREEN, self.name], env=env, stdout=log, stderr=log)
+            wait_for(lambda: quiet(["xdotool", "getmouselocation"], self.name), "nxagent", 30)
+            time.sleep(1)
+        # The display the terminal and tmux's clients connect to.
+        self.client = self.name
+        if hide:
+            self.hider = Hider(self.name, hide)
+            self.client = self.hider.name
+
+    def _spawn(self, command, **kwargs):
+        # A runaway server must die alone, not take the machine's memory with it.
+        proc = subprocess.Popen(["prlimit", f"--as={3 << 30}", *command], **kwargs)
+        self.procs.append(proc)
+        return proc
+
+    def _start(self, command, *screen):
+        read, write = os.pipe()
+        self._spawn([*command, "-displayfd", str(write), *screen, "-dpi", "96", "-nolisten", "tcp", "-noreset"],
+                    pass_fds=[write], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(write)
+        with os.fdopen(read) as pipe:
+            return ":" + pipe.readline().strip()
+
+    def close(self):
+        if self.hider:
+            self.hider.close()
+        for proc in reversed(self.procs):
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def quiet(command, on):
+    env = dict(os.environ, DISPLAY=on)
+    return subprocess.run(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+
+
+def wait_for(ready, what, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not (value := ready()):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+    return value
+
+
+class Term:
+    def __init__(self, server, binary, work, command=None, extra=""):
+        self.server, self.work = server, work
+        work.mkdir(parents=True, exist_ok=True)
+        self.input = work / "input"
+        self.input.write_bytes(b"")
+        self.fifo = work / "output"
+        os.mkfifo(self.fifo)
+        command = command or [sys.executable, str(Path(__file__).resolve()), "--probe", str(self.fifo), str(self.input)]
+        config = work / "alacritty.toml"
+        config.write_text(
+            "[general]\nlive_config_reload = false\nipc_socket = false\n"
+            "[window]\ndimensions = { columns = 80, lines = 24 }\n"
+            "[font]\nsize = 12\nnormal = { family = 'DejaVu Sans Mono' }\n"
+            "[cursor]\nstyle = { blinking = 'Never' }\n"
+            "[debug]\nrenderer = 'cpu'\n"
+            "[mouse]\nbindings = [{ mouse = 'Back', chars = 'BACK' }, { mouse = 'Forward', chars = 'FORWARD' }]\n" + extra
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ALACRITTY", "WAYLAND", "XDG_", "TMUX", "WINIT"))}
+        env.update(DISPLAY=server.client, HOME=str(work), LANG="C.UTF-8", TERM="xterm-256color", RUST_BACKTRACE="1")
+        self.log = work / "alacritty.log"
+        with self.log.open("wb") as log:
+            self.proc = subprocess.Popen([binary, "--config-file", str(config), "-e", *command], env=env, stdout=log, stderr=log)
+        self.d = display.Display(server.name)
+        self.window = wait_for(self._find, f"a window; see {self.log}", 30)
+        # There is no window manager to give the focus.
+        time.sleep(0.5)
+        self.focus(True)
+        time.sleep(0.5)
+
+    def _find(self):
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"alacritty exited: {self.log.read_text()}")
+        for window in self.d.screen().root.query_tree().children:
+            cls = window.get_wm_class()
+            if cls and "Alacritty" in cls and window.get_attributes().map_state == X.IsViewable:
+                return window
+
+    def focus(self, on):
+        target = self.window if on else self.d.screen().root
+        target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+        self.d.sync()
+
+    def do(self, *args, pause=0.3):
+        """xdotool on the server which has the input devices."""
+        subprocess.run(["xdotool", *map(str, args)], env=dict(os.environ, DISPLAY=self.server.outer), check=True, timeout=30)
+        time.sleep(pause)
+
+    def output(self, data):
+        with self.fifo.open("wb") as pipe:
+            pipe.write(data.encode())
+        time.sleep(0.3)
+
+    def received(self, clear=True):
+        time.sleep(0.2)
+        data = self.input.read_bytes()
+        if clear:
+            os.truncate(self.input, 0)
+        return data
+
+    def selection(self, name="primary"):
+        try:
+            done = subprocess.run(["xclip", "-o", "-selection", name], env=dict(os.environ, DISPLAY=self.server.name),
+                                  capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return "<timeout>"
+        return done.stdout.decode(errors="replace")
+
+    def geometry(self):
+        g = self.window.get_geometry()
+        pos = self.window.translate_coords(self.d.screen().root, 0, 0)
+        return -pos.x, -pos.y, g.width, g.height
+
+    def cell(self, column, line):
+        """Screen position of the middle of a cell, counting from 1."""
+        x, y, width, height = self.geometry()
+        cw, ch = width / 80, height / 24
+        return int(x + (column - 0.5) * cw), int(y + (line - 0.5) * ch)
+
+    def point(self, column, line, pause=0.3):
+        self.do("mousemove", *self.cell(column, line), pause=pause)
+
+    def shot(self, path=None):
+        """The window as the server with the screen shows it."""
+        time.sleep(0.5)
+        screen = display.Display(self.server.outer)
+        x, y, width, height = self.geometry()
+        image = screen.screen().root.get_image(x, y, width, height, X.ZPixmap, 0xFFFFFFFF)
+        screen.close()
+        picture = Image.frombytes("RGB", (width, height), image.data, "raw", "BGRX")
+        if path:
+            picture.save(path)
+        return picture
+
+    def close(self):
+        self.d.close()
+        self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
+class Checks:
+    def __init__(self):
+        self.failed = []
+
+    def __call__(self, name, ok, got=""):
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else f": got {got!r}"), flush=True)
+        if not ok:
+            self.failed.append(name)
+
+
+def keyboard(t, check):
+    t.point(40, 12)
+    t.received()
+    text = "Hello World! @#$%^&*()_+ {}|:\"<>?~"
+    t.do("type", "--delay", "30", text)
+    got = t.received()
+    check("typing, shifted keys", got == text.encode(), got)
+    t.do("key", "ctrl+c", "alt+x", "shift+Up", "ctrl+Right", "F5", "Return", "BackSpace", "Tab", "shift+Tab")
+    got = t.received()
+    want = b"\x03\x1bx\x1b[1;2A\x1b[1;5C\x1b[15~\r\x7f\t\x1b[Z"
+    check("control, alt and function keys", got == want, got)
+    t.do("key", "a", "b")
+    got = t.received()
+    check("no modifier sticks", got == b"ab", got)
+
+    if t.server.kind != "nxagent":
+        # nxagent copies the outer keyboard without its AltGr levels, so there is nothing to type.
+        t.do("key", "ISO_Level3_Shift+q", "ISO_Level3_Shift+5")
+        got = t.received()
+        check("AltGr", got == "ä€".encode(), got)
+
+    # The kitty protocol tells presses, repeats (:2) and releases (:3) apart.
+    t.output("\x1b[>11u")
+    t.received()
+    t.do("keydown", "a", pause=1.2)
+    t.do("keyup", "a")
+    got = t.received()
+    repeats = got.count(b":2u")
+    if t.server.kind == "nxagent":
+        # nxagent passes on each repeat as a release and a press.
+        check("key repeat", got.count(b"\x1b[97u") > 3, got)
+    else:
+        check("key repeat is marked as repeat", repeats > 3 and got.count(b":3u") == 1 and got.startswith(b"\x1b[97u"), got)
+    t.output("\x1b[<u")
+
+
+def focus(t, check):
+    t.output("\x1b[?1004h")
+    t.received()
+    t.focus(False)
+    time.sleep(0.3)
+    got = t.received()
+    check("focus out report", got == b"\x1b[O", got)
+    t.focus(True)
+    got = t.received()
+    check("focus in report", got == b"\x1b[I", got)
+    t.output("\x1b[?1004l")
+
+
+def reports(t, check):
+    t.point(5, 3)
+    t.output("\x1b[?1002h\x1b[?1006h")
+    t.received()
+    t.do("click", 1)
+    got = t.received()
+    check("click report", got == b"\x1b[<0;5;3M\x1b[<0;5;3m", got)
+    t.do("click", 2, "click", 3)
+    got = t.received()
+    check("middle and right reports", got == b"\x1b[<1;5;3M\x1b[<1;5;3m\x1b[<2;5;3M\x1b[<2;5;3m", got)
+    t.do("click", 4, "click", 5)
+    got = t.received()
+    check("wheel reports, one per step", got == b"\x1b[<64;5;3M\x1b[<65;5;3M", got)
+    t.do("click", 6, "click", 7)
+    got = t.received()
+    check("horizontal wheel reports", got == b"\x1b[<66;5;3M\x1b[<67;5;3M", got)
+    t.do("keydown", "ctrl", "click", 1, "keyup", "ctrl")
+    got = t.received()
+    check("ctrl click report", got.startswith(b"\x1b[<16;5;3M\x1b[<16;5;3m"), got)
+
+    t.do("mousedown", 1)
+    t.point(10, 6)
+    x, y, width, height = t.geometry()
+    t.do("mousemove", x + width + 100, y + height + 60)
+    t.do("mouseup", 1)
+    got = t.received()
+    check("drag, leaving the window", got.startswith(b"\x1b[<0;5;3M") and b"\x1b[<32;10;6M" in got
+          and got.endswith(b"\x1b[<32;80;24M\x1b[<0;80;24m"), got)
+    t.point(5, 3)
+    t.output("\x1b[?1002l\x1b[?1006l")
+    # Bindings are off while the program reads the mouse.
+    t.received()
+    t.do("click", 8, "click", 9)
+    got = t.received()
+    check("buttons 8 and 9", got == b"BACKFORWARD", got)
+
+
+def selection(t, check, work):
+    t.output("\x1b[2J\x1b[Halpha bravo charlie\r\nsecond line here\r\nsee http://example.com/page now\r\n")
+    t.received()
+    t.point(1, 1)
+    x, y = t.cell(1, 1)
+    t.do("mousemove", x - 3, y, "mousedown", 1)
+    t.point(11, 1)
+    x, y = t.cell(11, 1)
+    t.do("mousemove", x + 3, y)
+    t.do("mouseup", 1)
+    got = t.selection()
+    check("drag selects into PRIMARY", got == "alpha bravo", got)
+    t.shot(work / "selection.png")
+    time.sleep(0.5)
+    t.point(8, 1)
+    t.do("click", "--repeat", 2, "--delay", 80, 1)
+    got = t.selection()
+    check("double click selects a word", got == "bravo", got)
+    time.sleep(0.6)
+    t.point(3, 2)
+    t.do("click", "--repeat", 3, "--delay", 80, 1)
+    got = t.selection()
+    check("triple click selects a line", got == "second line here\n", got)
+    t.do("key", "ctrl+shift+c")
+    got = t.selection("clipboard")
+    check("copy to CLIPBOARD", got == "second line here\n", got)
+    t.received()
+    t.do("click", 2)
+    got = t.received()
+    check("middle click pastes PRIMARY", got == b"second line here\r", got)
+    subprocess.run(["xclip", "-i", "-selection", "clipboard"], input=b"from outside", check=True,
+                   env=dict(os.environ, DISPLAY=t.server.name), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    t.received()
+    t.do("key", "ctrl+shift+v")
+    got = t.received()
+    check("paste from CLIPBOARD", got == b"from outside", got)
+
+    t.do("click", 1)
+    t.point(70, 20)
+    before = t.shot()
+    t.point(8, 3)
+    after = t.shot(work / "url-hint.png")
+    cell_h = after.height // 24
+    row = (0, 2 * cell_h, after.width * 40 // 80, 3 * cell_h)
+    changed = ImageChops.difference(before.crop(row), after.crop(row)).getbbox()
+    check("URL is underlined under the mouse", changed is not None, changed)
+    # Leaving the window has to take the underline away again.
+    x, y, width, height = t.geometry()
+    t.do("mousemove", x + width + 50, y + 10)
+    left = t.shot()
+    changed = ImageChops.difference(before.crop(row), left.crop(row)).getbbox()
+    check("URL underline goes when the mouse leaves", changed is None, changed)
+
+
+def scrollback(t, check, work):
+    t.output("\x1b[2J\x1b[H" + "".join(f"history line {n:03d}\r\n" for n in range(200)))
+    t.point(40, 12)
+    bottom = t.shot()
+    t.do("click", "--repeat", 4, "--delay", 50, 4)
+    up = t.shot(work / "scrolled.png")
+    check("wheel scrolls back", ImageChops.difference(bottom, up).getbbox() is not None)
+    t.do("click", "--repeat", 4, "--delay", 50, 5)
+    down = t.shot()
+    changed = ImageChops.difference(bottom, down).getbbox()
+    check("wheel scrolls down again", changed is None, changed)
+
+
+def resize(t, check, work):
+    before = t.window.get_geometry()
+    t.window.configure(width=before.width * 3 // 4, height=before.height * 3 // 4)
+    t.d.sync()
+    time.sleep(1)
+    t.output("\x1b[2J\x1b[H\x1b[18t")
+    got = t.received()
+    match = re.fullmatch(rb"\x1b\[8;(\d+);(\d+)t", got)
+    check("resize reaches the program", bool(match) and int(match[1]) < 24 and int(match[2]) < 80, got)
+    t.shot(work / "resized.png")
+    t.window.configure(width=before.width, height=before.height)
+    t.d.sync()
+    time.sleep(1)
+
+
+def tmux(server, binary, work, check):
+    sock = f"x11-input-{os.getpid()}"
+    conf = work / "tmux.conf"
+    conf.write_text("set -g mouse on\nset -g status off\nset -g history-limit 1000\nset -g default-shell /bin/sh\n")
+    base = ["tmux", "-L", sock, "-f", str(conf)]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TMUX")}
+
+    def run(*args):
+        return subprocess.run([*base, *args], capture_output=True, text=True, env=env, timeout=20).stdout.strip()
+
+    lines = "sh -c 'seq 1 500; exec sleep 600'"
+    run("new-session", "-d", "-x", "80", "-y", "24", lines)
+    t = None
+    try:
+        t = Term(server, binary, work / "tmux", command=[*base, "attach"])
+        run("split-window", "-h", lines)
+        time.sleep(1)
+        active = lambda: run("display", "-p", "#{pane_index}")
+        t.point(10, 5)
+        t.do("click", 1, pause=0.6)
+        check("tmux: click selects the left pane", active() == "0", active())
+        t.point(70, 5)
+        t.do("click", 1, pause=0.6)
+        check("tmux: click selects the right pane", active() == "1", active())
+
+        width = lambda: int(run("display", "-p", "-t", ":.0", "#{pane_width}"))
+        border = width() + 1
+        t.point(border, 10)
+        t.do("mousedown", 1)
+        t.point(border - 10, 10)
+        t.do("mouseup", 1, pause=0.6)
+        check("tmux: drag moves the pane border", width() == border - 11, width())
+        border = width() + 1
+        t.point(border, 10)
+        t.do("mousedown", 1)
+        t.point(border + 5, 10)
+        x, y, w, h = t.geometry()
+        t.do("mousemove", x + w + 120, y + h // 2, pause=0.6)
+        t.shot(work / "tmux-drag.png")
+        check("tmux: dragging past the window moves the border to the edge", width() >= 77, width())
+        t.point(40, 10)
+        t.do("mouseup", 1, pause=0.6)
+        # tmux moves borders by the mouse's steps, so past the edge it can lag by a cell or two.
+        check("tmux: and back again", 37 <= width() <= 39, width())
+
+        t.point(10, 5)
+        t.do("click", "--repeat", 3, "--delay", 100, 4, pause=0.8)
+        in_mode = run("display", "-p", "-t", ":.0", "#{pane_in_mode} #{scroll_position}")
+        check("tmux: wheel enters copy mode and scrolls", re.fullmatch(r"1 [1-9]\d*", in_mode) is not None, in_mode)
+        t.shot(work / "tmux-wheel.png")
+    finally:
+        run("kill-server")
+        if t:
+            t.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--server", choices=["nxagent", "xvfb", "xvnc"], default="nxagent")
+    parser.add_argument("--hide", action="append", default=[], help="extension to deny, e.g. XInputExtension or RANDR")
+    parser.add_argument("--binary", default=str(ROOT / "target/debug/alacritty"))
+    parser.add_argument("--out", type=Path, help="keep logs and screenshots here")
+    parser.add_argument("--only", action="append", choices=["keyboard", "focus", "reports", "selection", "scrollback", "resize", "tmux"])
+    args = parser.parse_args()
+
+    work = args.out or Path(tempfile.mkdtemp(prefix="x11-input-"))
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    wanted = lambda name: not args.only or name in args.only
+    check = Checks()
+    server = Server(args.server, work, args.hide)
+    term = None
+    try:
+        term = Term(server, args.binary, work / "term")
+        term.shot(work / "start.png")
+        if wanted("keyboard"):
+            keyboard(term, check)
+        if wanted("focus"):
+            focus(term, check)
+        if wanted("reports"):
+            reports(term, check)
+        if wanted("selection"):
+            selection(term, check, work)
+        if wanted("scrollback"):
+            scrollback(term, check, work)
+        if wanted("resize"):
+            resize(term, check, work)
+        check("still running", term.proc.poll() is None, term.log.read_text()[-2000:])
+        term.close()
+        term = None
+        if wanted("tmux"):
+            tmux(server, args.binary, work, check)
+    finally:
+        if term:
+            term.close()
+        server.close()
+    print(f"{args.server}: {len(check.failed)} failed; logs and screenshots in {work}")
+    sys.exit(bool(check.failed))
+
+
+if __name__ == "__main__":
+    main()
