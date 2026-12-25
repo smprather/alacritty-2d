@@ -11,7 +11,7 @@ def _cmd_workload(args):
     from xtrp import workloads
     workloads.run_payload(args.name, args.status, n_bytes=args.bytes, lines=args.lines, seconds=args.seconds,
                           cols=args.cols, rows=args.rows, steps=args.steps, exit_after=args.exit, go=args.go,
-                          modes=[int(m) for m in args.modes.split(",") if m])
+                          modes=[int(m) for m in args.modes.split(",") if m], seed=args.seed)
     return 0
 
 
@@ -229,6 +229,7 @@ def main(argv=None):
     p.add_argument("--go", help="wait for this file to exist before starting (set by the runner)")
     p.add_argument("--exit", action="store_true", help="return after the end event (tests)")
     p.add_argument("--modes", default="", help="input-echo only: DEC private modes to set, e.g. 1003,1006,1004")
+    p.add_argument("--seed", type=int, default=1, help="pane payloads: which text")
     p.set_defaults(func=_cmd_workload)
 
     from xtrp.runner import PRESETS

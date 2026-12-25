@@ -233,8 +233,11 @@ GENERATORS = {"bulk-ascii": gen_bulk_ascii, "sgr-color": gen_sgr, "unicode": gen
 # region: (col, row, cols, rows) of the terminal where latency is taken, pixel-checked (None: the
 # first damage anywhere); e2e: also measure end to end over VNC; load: the command starts background
 # output on the go file, which the runner creates before the latency probes.
-Workload = collections.namedtuple("Workload", "name kind command timeout_s region e2e load")
-Workload.__new__.__defaults__ = (None, True, False)
+# samples, interval_ms: keys of a latency workload and the time between them. complete: also record
+# when the last paint of each key landed (screen complete). kind "drag" drags a pane border instead.
+Workload = collections.namedtuple("Workload", "name kind command timeout_s region e2e load samples "
+                                  "interval_ms complete")
+Workload.__new__.__defaults__ = (None, True, False, 40, 120, False)
 
 
 class WorkloadCtx(object):
@@ -312,7 +315,160 @@ def _tmux_type_load(ctx):
                                                         ";", "split-window", "-d", "-v", load)
 
 
+# --------------------------------------------------------------------------- tmux with many panes
+
+# Many panes, as in daily use. The tmux window is a fixed size, so terminals whose grids differ by a
+# column (VTE pads by a pixel: 191x56 against 192x56) get the same layouts and the same bytes from tmux.
+SCENE_W, SCENE_H = 190, 55
+# Pane ids in a private server are given in creation order. Mixed splits: the typing shell top left,
+# nvim beside it, a narrow full-height pane at the right, a log and a second shell below.
+_FIVE_SPLITS = (("-h", "-f", "-l", "28", "-t", "%0"), ("-h", "-l", "50%", "-t", "%0"),
+                ("-v", "-l", "40%", "-t", "%0"), ("-v", "-l", "35%", "-t", "%2"))
+_SIX_SPLITS = (("-h", "-t", "%0"), ("-v", "-t", "%0"), ("-v", "-t", "%1"), ("-h", "-t", "%2"),
+               ("-h", "-t", "%3"))
+LOG_TICK_S = 0.5
+FLOOD_LINES_PER_S = 2000
+SHELL_PANE = ["env", "PS1=$ ", "bash", "--norc", "--noprofile", "-i"]
+DRAG_CELLS, DRAG_STEP_MS, DRAGS = 20, 16, 6
+
+
+def layout_checksum(text):
+    """The checksum that starts a tmux layout string."""
+    csum = 0
+    for ch in text:
+        csum = ((csum >> 1) + ((csum & 1) << 15) + ord(ch)) & 0xffff
+    return "%04x" % csum
+
+
+def _split(total, parts):
+    """`parts` sizes filling `total` cells, with a one-cell border between neighbours; `parts` are
+    relative weights."""
+    free = total - (len(parts) - 1)
+    sizes = [free * p // sum(parts) for p in parts]
+    sizes[-1] += free - sum(sizes)
+    return sizes
+
+
+def custom_layout(columns, width=SCENE_W, height=SCENE_H):
+    """A tmux layout string for columns side by side, each a stack: `columns` is a list of
+    (width weight, [height weights]). Panes are numbered in order; tmux ignores the numbers."""
+    pane = iter(range(100))
+    cells, x = [], 0
+    for w, (_, rows) in zip(_split(width, [c[0] for c in columns]), columns):
+        heights = _split(height, rows)
+        if len(heights) == 1:
+            cells.append("%dx%d,%d,0,%d" % (w, height, x, next(pane)))
+        else:
+            stack, y = [], 0
+            for h in heights:
+                stack.append("%dx%d,%d,%d,%d" % (w, h, x, y, next(pane)))
+                y += h + 1
+            cells.append("%dx%d,%d,0[%s]" % (w, height, x, ",".join(stack)))
+        x += w + 1
+    body = "%dx%d,0,0{%s}" % (width, height, ",".join(cells))
+    return "%s,%s" % (layout_checksum(body), body)
+
+
+def layout_cycle():
+    """The layouts tmux-layout-switch goes through, from the tiled one it starts in."""
+    return ["main-vertical", "main-horizontal", "tiled", "even-horizontal",
+            custom_layout([(3, [1]), (2, [2, 1]), (2, [1, 1, 1])]),
+            custom_layout([(1, [1, 1]), (1, [3, 1]), (1, [1, 2])])]
+
+
+def _pane(ctx, name, *extra):
+    return _payload(ctx, name, *extra)
+
+
+def _quote(argv):
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+def _scene(ctx, first, splits, others, extra=()):
+    """The argv of a tmux session of fixed size: pane %0 runs `first`, then `splits` with `others`
+    in them. The layout is built by a script file, sourced by the new session."""
+    lines = ["set-option -g history-limit 2000",
+             "resize-window -x %d -y %d" % (SCENE_W, SCENE_H),
+             "set-option -gw fill-character ' '",
+             # no clock, host name or command name in the status line: the same bytes on every run
+             "set-option -g status-right ''", "set-option -gw automatic-rename off"]
+    # -d keeps %0 active; each pane gets one shell-command string.
+    for split, argv in zip(splits, others):
+        lines.append("split-window -d %s %s" % (_quote(split), shlex.quote(_quote(argv))))
+    lines.extend(extra)
+    path = os.path.join(ctx.workdir, "scene.tmux")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return (_env_prefix(ctx, _tmux_env(ctx), "LANG=C.UTF-8")
+            + tmux_argv(ctx.tmux_socket, "-f", TMUX_CONF, "new-session", "-n", "panes", _quote(first), ";", "source-file", path))
+
+
+def _source_file(ctx, name, lines):
+    path = os.path.join(ctx.workdir, name)
+    with open(path, "w") as f:
+        f.write(gen_source_file(lines))
+    return path
+
+
+def _five(ctx, side):
+    nvim = ["env", "LANG=C.UTF-8", _nvim(), "-u", NVIM_INIT, "-i", "NONE", "-n",
+            _source_file(ctx, "scene.c", 400)]
+    return _scene(ctx, SHELL_PANE, _FIVE_SPLITS,
+                  [side, nvim, _pane(ctx, "pane-tick"), SHELL_PANE])
+
+
+def _tmux_5pane_type(ctx):
+    return _five(ctx, SHELL_PANE)
+
+
+def _tmux_5pane_load(ctx):
+    return _five(ctx, _pane(ctx, "pane-flood"))
+
+
+def _tmux_5pane_scroll(ctx):
+    """less in the top left pane; `a` and BackSpace page it down and up one line while two logs tick."""
+    less = ["env", "LESSHISTFILE=-", "less", _source_file(ctx, "paged.c", 4000)]
+    return _scene(ctx, less, _FIVE_SPLITS,
+                  [_pane(ctx, "pane-text", "--seed", "2"), _pane(ctx, "pane-tick", "--seed", "3"),
+                   _pane(ctx, "pane-tick", "--seed", "4"), SHELL_PANE],
+                  extra=["bind-key -n a send-keys -t %0 j", "bind-key -n BSpace send-keys -t %0 k"])
+
+
+def _tmux_layout_switch(ctx):
+    """Six full panes; `a` and BackSpace both select the next layout of layout_cycle(). Each layout has
+    its own root key table, which the binding leaves for the next one's."""
+    layouts = layout_cycle()
+    binds = []
+    for i, layout in enumerate(layouts):
+        for key in ("a", "BSpace"):
+            binds.append("bind-key -T l%d %s select-layout %s \\; set-option key-table l%d"
+                         % (i, key, shlex.quote(layout), (i + 1) % len(layouts)))
+    others = [_pane(ctx, "pane-text", "--seed", str(n)) for n in range(2, 7)]
+    return _scene(ctx, _pane(ctx, "pane-text", "--seed", "1"), _SIX_SPLITS, others,
+                  extra=["select-layout tiled"] + binds + ["set-option key-table l0"])
+
+
+def _tmux_border_drag(ctx):
+    """Five full panes and the mouse on, for dragging the border right of the top left pane. No program
+    that repaints on a resize: tmux holds back a pane's new size for up to 250 ms, which would put the
+    same floor under every terminal's lag."""
+    others = [_pane(ctx, "pane-text", "--seed", str(n)) for n in range(2, 6)]
+    return _scene(ctx, _pane(ctx, "pane-text", "--seed", "1"), _FIVE_SPLITS, others,
+                  extra=["set-option -g mouse on"])
+
+
+# The top left pane's first row, and a block of it, in cells of the 5-pane layout.
+_FIVE_PROMPT = (0, 0, 20, 1)
+_FIVE_PAGE = (0, 0, 70, 30)
+
 WORKLOADS = {w.name: w for w in (
+    Workload("tmux-5pane-type", "latency", _tmux_5pane_type, 60, region=_FIVE_PROMPT, e2e=False, load=True),
+    Workload("tmux-5pane-load", "latency", _tmux_5pane_load, 60, region=_FIVE_PROMPT, e2e=False, load=True),
+    Workload("tmux-5pane-scroll", "latency", _tmux_5pane_scroll, 60, region=_FIVE_PAGE, e2e=False, load=True,
+             complete=True),
+    Workload("tmux-layout-switch", "latency", _tmux_layout_switch, 60, e2e=False, samples=30,
+             interval_ms=300, complete=True),
+    Workload("tmux-border-drag", "drag", _tmux_border_drag, 60, e2e=False),
     Workload("shell-echo", "latency",
              lambda ctx: _env_prefix(ctx, "PS1=$ ") + ["bash", "--norc", "--noprofile", "-i"], 60),
     Workload("nvim-type", "latency",
@@ -423,13 +579,39 @@ def _await_go(go, timeout_s=600.0):
         time.sleep(0.005)
 
 
+def _pane_text(seed):
+    """Fill a pane with coloured compiler output, then stay."""
+    _write_all(b"".join(gen_compile_log(200, seed)))
+    while True:
+        time.sleep(3600)
+
+
+def _pane_log(go, seed, lines_per_s, chunk_s):
+    """After the go file, compiler output at a steady rate: the same work for every terminal."""
+    lines = b"".join(gen_compile_log(4000, seed)).split(b"\n")[:-1]
+    _await_go(go)
+    t0, sent = time.monotonic(), 0
+    while True:
+        due = int((time.monotonic() - t0) * lines_per_s) + 1
+        if due > sent:
+            _write_all(b"".join(lines[i % len(lines)] + b"\n" for i in range(sent, due)))
+            sent = due
+        time.sleep(chunk_s)
+
+
 def run_payload(name, status, n_bytes=None, lines=None, seconds=None, cols=None, rows=None, steps=None,
-                exit_after=False, go=None, modes=()):
+                exit_after=False, go=None, modes=(), seed=1):
     """The in-terminal side of a throughput workload. Sleeps forever afterwards unless exit_after.
 
     The data is generated first; the start event and the writing wait for the go file. `modes` is
     for the test-only input-echo payload."""
     sync = os.environ.get("XTRP_SYNC") == "1"
+    if name == "pane-text":
+        return _pane_text(seed)
+    if name == "pane-tick":
+        return _pane_log(go, seed, 1.0 / LOG_TICK_S, LOG_TICK_S)
+    if name == "pane-flood":
+        return _pane_log(go, seed, FLOOD_LINES_PER_S, 0.01)
     if name == "key-marker":
         return _key_marker()
     if name == "input-echo":

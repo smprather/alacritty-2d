@@ -184,6 +184,25 @@ class RunnerTest(unittest.TestCase):
         w, h = load["geometry"]["window_px"]
         self.assertGreater(load["metrics"]["damage_area_px"], 30 * w * h, load["metrics"])
 
+    def test_many_pane_workloads_measure_keys_switches_and_drags(self):
+        need_tool("tmux")
+        need_tool("less")
+        block = {"displays": ["xvfb"], "wms": ["none"], "sizes": ["large"], "fonts": ["dejavu"],
+                 "workloads": ["tmux-5pane-load", "tmux-5pane-scroll", "tmux-layout-switch", "tmux-border-drag"],
+                 "iterations": 1}
+        self.assertEqual(run_preset([block], ["baseline"], self.out), 4)
+        recs = {r["key"]["workload"]: r for r in load_records(self.out)}
+        for name, r in recs.items():
+            self.assertEqual(r["flags"]["errors"], [], name)
+        for name, count in (("tmux-5pane-scroll", 40), ("tmux-layout-switch", 30)):
+            m = recs[name]["metrics"]
+            self.assertEqual(len(m["complete_ms"]), count, name)
+            self.assertTrue(all(a is not None and b >= a for a, b in zip(m["latency_ms"], m["complete_ms"])), m)
+        self.assertEqual(len(recs["tmux-5pane-load"]["metrics"]["latency_ms"]), 40)
+        drag = recs["tmux-border-drag"]["metrics"]
+        self.assertEqual(len(drag["drag_lag_ms"]), 6)
+        self.assertTrue(all(v is not None and v > 0 for v in drag["drag_lag_ms"]), drag)
+
     def test_broken_build_is_recorded_and_matrix_continues(self):
         builds = os.path.join(self.out, "builds.json")
         with open(builds, "w") as f:

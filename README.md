@@ -55,6 +55,7 @@ comparing them would flag noise. `baseline-twin` (the same binary under another 
 the remaining noise.
 
 Alacritty builds are measured beside xfce4-terminal: see [`bench/ALACRITTY.md`](bench/ALACRITTY.md).
+The bake-off of VTE 0.84.2 builds against Alacritty's CPU renderer: [`bench/BAKEOFF.md`](bench/BAKEOFF.md).
 
 The rules that keep the harness safe on the host:
 

@@ -11,6 +11,8 @@ import unittest
 from tests.xenv import need_tool, pid_alive
 from xtrp.display import XServer
 from xtrp.model import load_builds
+from xtrp import workloads
+from xtrp.runner import ALL_WORKLOADS, PANE_WORKLOADS
 from xtrp.terminal import Terminal, descendants
 from xtrp.workloads import (CHUNK, WORKLOADS, WorkloadCtx, gen_box, gen_bulk_ascii, gen_compile_log,
                             cleanup, gen_sgr, gen_source_file, gen_unicode, tmux_argv)
@@ -97,11 +99,14 @@ class WorkloadTableTest(unittest.TestCase):
     def ctx(self, **kw):
         return WorkloadCtx(status_path=os.path.join(self.tmp, "status.jsonl"), workdir=self.tmp, **kw)
 
-    def test_workload_table_is_exactly_the_thirteen(self):
-        self.assertEqual(sorted(WORKLOADS), sorted(THIRTEEN))
+    def test_workload_table_is_the_thirteen_and_the_many_pane_ones(self):
+        self.assertEqual(sorted(ALL_WORKLOADS), sorted(THIRTEEN))
+        self.assertEqual(sorted(WORKLOADS), sorted(THIRTEEN + PANE_WORKLOADS))
         kinds = {n: w.kind for n, w in WORKLOADS.items()}
         self.assertEqual(sorted(n for n, k in kinds.items() if k == "latency"),
-                         ["nvim-type", "shell-echo", "tmux-pane-switch", "tmux-type", "tmux-type-load"])
+                         ["nvim-type", "shell-echo", "tmux-5pane-load", "tmux-5pane-scroll", "tmux-5pane-type",
+                          "tmux-layout-switch", "tmux-pane-switch", "tmux-type", "tmux-type-load"])
+        self.assertEqual(kinds["tmux-border-drag"], "drag")
 
     def test_every_command_is_an_argv_list(self):
         for name, w in sorted(WORKLOADS.items()):
@@ -110,7 +115,7 @@ class WorkloadTableTest(unittest.TestCase):
             self.assertGreater(w.timeout_s, 0)
 
     def test_tmux_workloads_use_a_private_socket_and_tmpdir(self):
-        for name in ("tmux-type", "tmux-bulk-split"):
+        for name in ["tmux-type", "tmux-bulk-split"] + PANE_WORKLOADS:
             ctx = self.ctx()
             argv = WORKLOADS[name].command(ctx)
             self.assertIn("-L", argv)
@@ -122,6 +127,21 @@ class WorkloadTableTest(unittest.TestCase):
         for bad in ("default", "", "scratch"):
             with self.assertRaises(ValueError):
                 tmux_argv(bad, "kill-server")
+
+    def test_scenes_have_a_fixed_size_and_the_same_panes_every_time(self):
+        for name, panes in (("tmux-5pane-type", 5), ("tmux-5pane-load", 5), ("tmux-5pane-scroll", 5),
+                            ("tmux-layout-switch", 6), ("tmux-border-drag", 5)):
+            argv = WORKLOADS[name].command(self.ctx())
+            with open(argv[-1]) as f:
+                script = f.read()
+            self.assertIn("resize-window -x 190 -y 55", script, name)
+            self.assertEqual(script.count("split-window"), panes - 1, name)
+            self.assertIn("LANG=C.UTF-8", argv)
+
+    def test_layout_strings(self):
+        layout = workloads.custom_layout([(1, [1]), (1, [1, 1])], width=81, height=25)
+        self.assertEqual(layout[5:], "81x25,0,0{40x25,0,0,0,40x25,41,0[40x12,41,0,1,40x12,41,13,2]}")
+        self.assertEqual(len(workloads.layout_cycle()), len(set(workloads.layout_cycle())))
 
     def test_sync_variant_sets_env(self):
         self.assertIn("XTRP_SYNC=1", WORKLOADS["nvim-type"].command(self.ctx(sync=True)))
@@ -176,7 +196,11 @@ class PayloadTest(unittest.TestCase):
         for name, w in sorted(WORKLOADS.items()):
             argv = w.command(ctx)
             if w.kind == "throughput" or w.load:
-                self.assertIn(ctx.go_path, " ".join(argv), name)
+                said = " ".join(argv)
+                if "source-file" in argv:                  # the other panes are in the scene script
+                    with open(argv[-1]) as f:
+                        said += f.read()
+                self.assertIn(ctx.go_path, said, name)
         self.assertTrue(WORKLOADS["tmux-type-load"].load)
         self.assertFalse(WORKLOADS["tmux-type-load"].e2e)          # the other pane keeps VNC busy
         self.assertIsNotNone(WORKLOADS["tmux-type-load"].region)
@@ -279,6 +303,27 @@ class WorkloadInTerminalTest(unittest.TestCase):
         while time.monotonic() < deadline and any(pid_alive(p) for p in servers):
             time.sleep(0.05)
         self.assertFalse(any(pid_alive(p) for p in servers), servers)
+
+
+    def test_tmux_accepts_the_custom_layouts(self):
+        need_tool("tmux")
+        env = dict(os.environ, TMUX_TMPDIR=self.tmp)
+        socket = "xtrp-%d-layout" % os.getpid()
+
+        def tmux(*args):
+            return subprocess.run(tmux_argv(socket, "-f", "/dev/null", *args), env=env, check=True, timeout=10,
+                                  stdout=subprocess.PIPE, universal_newlines=True).stdout
+
+        tmux("new-session", "-d", "-x", "190", "-y", "55", "sleep 60")
+        self.addCleanup(tmux, "kill-server")
+        for i in range(5):
+            tmux("split-window", "sleep 60")
+            tmux("select-layout", "tiled")
+        for layout in workloads.layout_cycle()[4:]:
+            tmux("select-layout", layout)
+            now = tmux("display-message", "-p", "#{window_layout}")
+            shape = lambda text: re.sub(r",\d+(?=[,\]}]|$)", "", text.strip()[5:])     # no checksum, no pane ids
+            self.assertEqual(shape(now), shape(layout))
 
 
 def _cmdline(pid):

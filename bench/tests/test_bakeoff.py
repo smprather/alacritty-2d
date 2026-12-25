@@ -81,12 +81,13 @@ class BuildsTest(TempTest):
 
     def test_presets_cover_every_workload_and_both_displays_an_even_number_of_times(self):
         runs = runner.expand("bakeoff", ["a", "b", "c", "d"])
-        self.assertEqual(len(runs), 13 * 2 * 2 * 4)
+        self.assertEqual(len(runs), 12 * 2 * 2 * 4)
+        self.assertEqual([k.workload for k, _, _ in runs[:20:4]], runner.PANE_WORKLOADS)
         self.assertEqual({k.display_kind for k, _, _ in runs}, {"xvnc", "xvnc+x11remote"})
         self.assertEqual([k.build for k, _, _ in runs[:4]], ["a", "b", "c", "d"])
         second = [k.build for k, it, _ in runs if it == 1][:4]
         self.assertEqual(second, ["d", "c", "b", "a"])
-        self.assertEqual(len(runner.expand("bakeoff-smoke", ["a"])), 13)
+        self.assertEqual(len(runner.expand("bakeoff-smoke", ["a"])), 12)
 
     def test_resident_memory_of_a_process(self):
         self.assertGreater(proc_rss_mb(os.getpid()), 1)
@@ -156,6 +157,13 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("boom", text)
         self.assertNotIn("### Throughput", text)       # only the paced workload had a figure
         self.assertIn("| fullscreen-redraw | 300 | - |", lines)
+
+    def test_the_many_pane_rows_lead_each_display(self):
+        records = [rec(b, {"drag_lag_ms": [v] * 6, "term_cpu_s": 1.0}, workload="tmux-border-drag")
+                   for b, v in (("a", 100.0), ("b", 300.0))]
+        text = bakeoff.render_summary(records, ["a", "b"], {"preset": "bakeoff"})
+        head = text[text.index("### Many panes"):text.index("### Border drag")]
+        self.assertIn("| tmux-border-drag: Border drag lag, median (ms) | **100** | 300 |", head)
 
     def test_busy(self):
         quiet = {"busy": 0.02, "loadavg": [0.2, 0.2, 0.2], "cpus": 2}

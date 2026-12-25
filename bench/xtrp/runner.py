@@ -29,7 +29,13 @@ from xtrp.terminal import FONTS, Terminal
 from xtrp.x11proxy import X11Proxy
 
 MIB = 1 << 20
-ALL_WORKLOADS = list(workloads.WORKLOADS)
+# many panes, layout changes and border drags: what the bake-off leads with
+PANE_WORKLOADS = ["tmux-5pane-type", "tmux-5pane-load", "tmux-5pane-scroll", "tmux-layout-switch",
+                  "tmux-border-drag"]
+ALL_WORKLOADS = [w for w in workloads.WORKLOADS if w not in PANE_WORKLOADS]
+# the older workloads the bake-off keeps, so that three builds still take about 20 minutes
+BAKEOFF_WORKLOADS = PANE_WORKLOADS + ["shell-echo", "nvim-type", "nvim-scroll", "bulk-ascii", "sgr-color",
+                                      "unicode", "tmux-bulk-split"]
 LATENCY_SAMPLES = 40
 E2E_SAMPLES = 20
 KEY_INTERVAL_MS = 120
@@ -56,14 +62,14 @@ PRESETS = collections.OrderedDict((
     # matched. xvnc+x11remote runs through the VNC server too.
     ("compare", [dict(displays=["xvnc", "xvnc+x11remote"], rtts=[0.25], vnc_encodings=["tight"], wms=["none"],
                       sizes=["large"], fonts=["dejavu"], workloads=ALL_WORKLOADS, iterations=2)]),
-    # bench/bakeoff (bench/BAKEOFF.md): compare's workloads and displays, with less bulk output so that
-    # four builds take under 20 minutes.
+    # bench/bakeoff (bench/BAKEOFF.md): compare's displays; the many-pane workloads first, then the most
+    # telling of the older ones, with less bulk output, so that three builds take about 20 minutes.
     ("bakeoff", [dict(displays=["xvnc", "xvnc+x11remote"], rtts=[0.25], vnc_encodings=["tight"], wms=["none"],
-                      sizes=["large"], fonts=["dejavu"], workloads=ALL_WORKLOADS, iterations=2,
+                      sizes=["large"], fonts=["dejavu"], workloads=BAKEOFF_WORKLOADS, iterations=2,
                       n_bytes=20 * MIB)]),
     # Every workload once through the proxy and the VNC server: does the machinery work, not how fast.
     ("bakeoff-smoke", [dict(displays=["xvnc+x11remote"], rtts=[0.25], vnc_encodings=["tight"], wms=["none"],
-                            sizes=["large"], fonts=["dejavu"], workloads=ALL_WORKLOADS, iterations=1,
+                            sizes=["large"], fonts=["dejavu"], workloads=BAKEOFF_WORKLOADS, iterations=1,
                             n_bytes=2 * MIB)]),
 ))
 
@@ -179,12 +185,13 @@ def _region_px(region, geometry):
     return x, y, min(w - x, int(nc * cw) + 2), min(h - y, int(nr * ch) + 2)
 
 
-def _latency_samples(xs, term, region, require_focus):
+def _latency_samples(xs, term, region, require_focus, samples=None, interval_ms=None):
     """xlat.latency on the terminal. With `require_focus` (live runs on a real desktop) nothing is
     typed unless the terminal has keyboard focus; one refusal gets a second focus attempt."""
     for attempt in (1, 2):
         try:
-            return xlat.latency(xs.display, term.window, LATENCY_SAMPLES, KEY_INTERVAL_MS, detail=True,
+            return xlat.latency(xs.display, term.window, samples or LATENCY_SAMPLES,
+                                interval_ms or KEY_INTERVAL_MS, detail=True,
                                 region=region, verify_pixels=region is not None, require_focus=require_focus)
         except xlat.NotFocusedError:
             if attempt == 2:
@@ -195,8 +202,10 @@ def _latency_samples(xs, term, region, require_focus):
 
 def _measure_latency(term, xs, rfb, metrics, wl, geometry, require_focus=False):
     region = _region_px(wl.region, geometry)
-    samples = _latency_samples(xs, term, region, require_focus)
+    samples = _latency_samples(xs, term, region, require_focus, wl.samples, wl.interval_ms)
     metrics["latency_ms"] = [s["ms"] for s in samples]
+    if wl.complete:
+        metrics["complete_ms"] = [s["done_ms"] for s in samples]
     if region is None:                # pixel-checked samples need no multi-paint caveat
         metrics["latency_multi_paint"] = sum(1 for s in samples if s["paints"] > 1)
     if rfb is not None and wl.e2e:
@@ -206,6 +215,37 @@ def _measure_latency(term, xs, rfb, metrics, wl, geometry, require_focus=False):
             e2e.append(rfb.key_roundtrip_ms(KEYSYMS[i % 2]))
             time.sleep(max(0.0, t0 + KEY_INTERVAL_MS / 1000.0 - time.monotonic()))
         metrics["e2e_latency_ms"] = e2e
+
+
+def _tmux_query(ctx, fmt):
+    env = dict(platform.plain_env(), TMUX_TMPDIR=ctx.workdir)
+    r = subprocess.run(workloads.tmux_argv(ctx.tmux_socket, "display-message", "-p", "-t", "%0", fmt), env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True,
+                       timeout=10)
+    return int(r.stdout.strip())
+
+
+def _measure_drag(term, xs, ctx, metrics, geometry):
+    """Drag the border right of the top left tmux pane to and fro, checking that the pane followed."""
+    (width_px, height_px), (cols, rows) = geometry["window_px"], geometry["cells"]
+    cell_w, cell_h = width_px // cols, height_px // rows
+    pad_x, pad_y = (width_px - cols * cell_w) // 2, (height_px - rows * cell_h) // 2
+    lags, paints = [], []
+    for i in range(workloads.DRAGS):
+        direction = -1 if i % 2 == 0 else 1
+        before = _tmux_query(ctx, "#{pane_width}")
+        x = pad_x + before * cell_w + cell_w // 2        # the border is the column after the pane
+        y = pad_y + 5 * cell_h + cell_h // 2
+        r = xlat.drag(xs.display, term.window, x, y, direction * cell_w, workloads.DRAG_CELLS,
+                      workloads.DRAG_STEP_MS)
+        after = _tmux_query(ctx, "#{pane_width}")
+        if after != before + direction * workloads.DRAG_CELLS:
+            raise RuntimeError("drag %d moved the border from %d to %d columns, wanted %+d"
+                               % (i, before, after, direction * workloads.DRAG_CELLS))
+        lags.append(r["lag_ms"])
+        paints.append(r["paints"])
+    metrics["drag_lag_ms"] = lags
+    metrics["drag_paints"] = paints
 
 
 def _measure_throughput(term, dw, ctx, wl, metrics, flags):
@@ -303,6 +343,8 @@ def run_one(key, iteration, n_bytes, registry, xs, xlat_info, rfb, proxy, rc, li
             dw.reset()
             if wl.kind == "latency":
                 _measure_latency(term, xs, rfb, metrics, wl, geometry, require_focus=live)
+            elif wl.kind == "drag":
+                _measure_drag(term, xs, ctx, metrics, geometry)
             else:
                 open(ctx.go_path, "w").close()
                 _measure_throughput(term, dw, ctx, wl, metrics, flags)

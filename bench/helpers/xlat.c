@@ -8,6 +8,8 @@
  *                [--region X,Y,W,H [--verify-pixels]] (exit 2 when not focused)
  *   xlat damage --window W     ({"ready":..} once armed, then rects until SIGTERM/SIGINT)
  *   xlat pick
+ *   xlat drag --window W --from X,Y --dx PX --steps N --interval-ms M --timeout-ms QUIET
+ *                             (button 1 drag; moves the real pointer: test displays only)
  *   xlat geometry --window W  (position on the root, size, and the root's size)
  *   xlat fill --window W      (move to 0,0 and resize to the whole root; for the no-WM case)
  *   xlat type --window W --keys a,shift+a,ctrl+c,F5   (X keysym names; modifiers shift ctrl alt altgr;
@@ -442,12 +444,80 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
                    (long long)t_inject);
         else
             printf("{\"i\":%ld,\"inject_ns\":%lld,\"damage_ns\":%lld,\"paints\":%d,\"last_ns\":%lld,"
-                   "\"unchanged\":%d}\n", i, (long long)t_inject, (long long)t_damage, paints,
-                   (long long)t_paint, unchanged);
+                   "\"unchanged\":%d,\"end_ns\":%lld}\n", i, (long long)t_inject, (long long)t_damage,
+                   paints, (long long)t_paint, unchanged, (long long)t_last);
         if (before)
             XDestroyImage(before);
         sleep_ns(t_inject + (int64_t)interval_ms * 1000000LL - now_ns());
     }
+    XDamageDestroy(dpy, dmg);
+    XSync(dpy, False);
+    return 0;
+}
+
+typedef struct {
+    int64_t last;
+    int paints;
+} Paints;
+
+/* Read damage until `until`, counting separate bursts. */
+static void collect_paints(Display *dpy, int ev_base, int64_t until, Paints *p)
+{
+    while (!g_stop && wait_event(dpy, until)) {
+        XEvent ev;
+        int64_t t;
+        XNextEvent(dpy, &ev);
+        if (ev.type != ev_base + XDamageNotify)
+            continue;
+        t = now_ns();
+        if (p->last < 0 || t - p->last > PAINT_GAP_NS)
+            p->paints++;
+        p->last = t;
+    }
+}
+
+/* Drag with button 1 from (x, y) in `w`, `steps` moves of `dx` pixels, `step_ms` apart, then release.
+ * The result: when the last move was sent, when the last damage arrived (after `quiet_ms` without
+ * any), and how many separate paints showed. */
+static int mode_drag(Display *dpy, Window w, int x, int y, int dx, long steps, long step_ms, long quiet_ms)
+{
+    Window root = DefaultRootWindow(dpy), child;
+    int ev_base, rx, ry, scr = DefaultScreen(dpy);
+    int64_t t_next, t_start, t_move = 0, cap;
+    Paints p = {-1, 0};
+    Damage dmg;
+    long i;
+    g_xerr = 0;
+    if (!XTranslateCoordinates(dpy, w, root, x, y, &rx, &ry, &child) || g_xerr)
+        die("XTranslateCoordinates failed (bad window?)");
+    XTestFakeMotionEvent(dpy, scr, rx, ry, CurrentTime);
+    XSync(dpy, False);
+    sleep_ns(50000000LL);
+    dmg = damage_on(dpy, w, &ev_base);
+    t_start = now_ns();
+    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);
+    XFlush(dpy);
+    t_next = t_start;
+    for (i = 1; i <= steps && !g_stop; i++) {
+        t_next += (int64_t)step_ms * 1000000LL;
+        collect_paints(dpy, ev_base, t_next, &p);
+        t_move = now_ns();
+        XTestFakeMotionEvent(dpy, scr, rx + (int)i * dx, ry, CurrentTime);
+        XFlush(dpy);
+    }
+    collect_paints(dpy, ev_base, t_move + (int64_t)step_ms * 1000000LL, &p);
+    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);
+    XFlush(dpy);
+    cap = now_ns() + 5000000000LL;
+    for (;;) {
+        int64_t since = p.last > t_move ? p.last : t_move;
+        int64_t quiet = since + (int64_t)quiet_ms * 1000000LL;
+        if (now_ns() >= quiet || now_ns() >= cap || g_stop)
+            break;
+        collect_paints(dpy, ev_base, quiet, &p);
+    }
+    printf("{\"start_ns\":%lld,\"last_motion_ns\":%lld,\"last_damage_ns\":%lld,\"paints\":%d}\n",
+           (long long)t_start, (long long)t_move, (long long)p.last, p.paints);
     XDamageDestroy(dpy, dmg);
     XSync(dpy, False);
     return 0;
@@ -712,6 +782,8 @@ int main(int argc, char **argv)
     const char *mode, *title = NULL, *keys = NULL, *script = NULL, *out = NULL;
     long window = 0, samples = 40, interval_ms = 120, timeout_ms = 2000;
     int require_focus = 0, verify = 0, i, rc;
+    int from_x = 0, from_y = 0;
+    long dx = 0, steps = 0;
     WatchArea region = {0, 0, 0, 0, 0};
     Display *dpy;
 
@@ -753,6 +825,17 @@ int main(int argc, char **argv)
                 die("missing value for --out");
             out = v;
             i++;
+        } else if (strcmp(a, "--from") == 0) {
+            if (!v || sscanf(v, "%d,%d", &from_x, &from_y) != 2)
+                die("--from wants X,Y");
+            i++;
+        } else if (strcmp(a, "--dx") == 0) {
+            if (!v || sscanf(v, "%ld", &dx) != 1 || dx == 0)
+                die("--dx wants a number of pixels, either way");
+            i++;
+        } else if (strcmp(a, "--steps") == 0) {
+            steps = arg_long(a, v);
+            i++;
         } else if (strcmp(a, "--require-focus") == 0) {
             require_focus = 1;
         } else if (strcmp(a, "--verify-pixels") == 0) {
@@ -791,6 +874,10 @@ int main(int argc, char **argv)
         if (verify && !region.on)
             die("--verify-pixels needs --region");
         rc = mode_latency(dpy, (Window)window, samples, interval_ms, timeout_ms, require_focus, &region, verify);
+    } else if (strcmp(mode, "drag") == 0) {
+        if (!window || steps <= 0)
+            die("drag needs --window, --from, --dx and --steps");
+        rc = mode_drag(dpy, (Window)window, from_x, from_y, (int)dx, steps, interval_ms, timeout_ms);
     } else if (strcmp(mode, "damage") == 0) {
         if (!window)
             die("damage needs --window");

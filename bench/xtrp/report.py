@@ -22,7 +22,7 @@ KEY_FIELDS = ("display_kind", "wm", "rtt_ms", "vnc_encoding", "size", "font", "v
 METRIC_DIRECTION = {m: -1 for m in (
     "term_cpu_s", "xserver_cpu_s", "damage_area_px", "latency_ms", "e2e_latency_ms",
     "total_s", "vnc_bytes", "x11_c2s_bytes", "x11_s2c_bytes", "x11_replies", "x11_requests",
-    "x11_image_bytes", "startup_x11_replies", "rss_mb",
+    "x11_image_bytes", "startup_x11_replies", "rss_mb", "complete_ms", "drag_lag_ms",
     # keys followed by a separate later paint: the first damage may not be the echo, so more of them
     # in the candidate means its latency_ms needs checking before it is believed
     "latency_multi_paint")}
@@ -30,7 +30,7 @@ METRIC_DIRECTION.update({
     "throughput_mb_s": 1,
     "frames": 1,                 # fullscreen-redraw frames written in its fixed time: more = kept up
     "vnc_copyrect_area": 0,      # more CopyRect is the goal of scroll-by-copy, not a regression
-    "elapsed_s": 0, "drain_s": 0, "vnc_rects": 0, "vnc_updates": 0, "damage_events": 0,
+    "drag_paints": 0, "elapsed_s": 0, "drain_s": 0, "vnc_rects": 0, "vnc_updates": 0, "damage_events": 0,
     # Launch time is bimodal (two clusters ~5 ms apart without mutter) or wide (106-306 ms with mutter
     # on Xvnc), whatever the build, so a median of a few samples cannot hold 5%; startup is not a goal
     # of this project either.

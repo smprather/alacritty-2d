@@ -143,6 +143,18 @@ def fill_screen(display, window):
     run_json(["fill", "--window", window], display, 5.0)
 
 
+def drag(display, window, x, y, dx, steps, step_ms, quiet_ms=500):
+    """Drag button 1 from (x, y) in `window` by `steps` moves of `dx` pixels. {"lag_ms": last move to
+    last damage (None without damage after it), "paints": separate paints}. Test displays only."""
+    r = run_json(["drag", "--window", window, "--from", "%d,%d" % (x, y), "--dx", dx, "--steps", steps,
+                  "--interval-ms", step_ms, "--timeout-ms", quiet_ms], display,
+                 steps * step_ms / 1000.0 + 15.0)[0]
+    lag = None
+    if r["last_damage_ns"] >= r["last_motion_ns"]:
+        lag = (r["last_damage_ns"] - r["last_motion_ns"]) / 1e6
+    return {"lag_ms": lag, "paints": r["paints"]}
+
+
 def latency(display, window, samples, interval_ms=120, timeout_ms=2000, require_focus=False, region=None,
             detail=False, verify_pixels=False):
     """Keypress-to-damage latency per sample, in ms (None when no damage arrived).
@@ -171,6 +183,7 @@ def latency(display, window, samples, interval_ms=120, timeout_ms=2000, require_
     for r in records:
         if "i" in r:
             ms = None if r["damage_ns"] is None else (r["damage_ns"] - r["inject_ns"]) / 1e6
-            out.append({"ms": ms, "paints": r.get("paints", 0), "unchanged": r.get("unchanged", 0)}
-                       if detail else ms)
+            done = None if ms is None else (r["end_ns"] - r["inject_ns"]) / 1e6
+            out.append({"ms": ms, "paints": r.get("paints", 0), "unchanged": r.get("unchanged", 0),
+                        "done_ms": done} if detail else ms)
     return out

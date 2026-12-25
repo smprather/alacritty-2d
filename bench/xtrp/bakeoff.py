@@ -28,7 +28,7 @@ GL_BUILD = "alacritty-gl"
 NOISE_PCT = 5.0
 BUSY_LIMIT = 0.10               # fraction of all CPUs other processes may use before a warning
 LOAD_LIMIT = 1.0
-ECHO_WORKLOADS = ("shell-echo", "nvim-type", "tmux-type", "tmux-pane-switch")
+ECHO_WORKLOADS = ("tmux-5pane-type", "tmux-5pane-scroll", "tmux-layout-switch", "shell-echo", "nvim-type")
 ECHO_SAMPLES = 40
 
 # (title, metric, statistic of a run's samples, sign (+1 more is better, -1 less, 0 never marked),
@@ -37,6 +37,13 @@ Row = collections.namedtuple("Row", "title metric stat sign cross note")
 ROWS = (
     Row("Latency, median (ms): key to first damage", "latency_ms", "median", -1, True, ""),
     Row("Latency, p90 (ms)", "latency_ms", "p90", -1, True, ""),
+    Row("Screen complete, median (ms): key to last paint", "complete_ms", "median", -1, True,
+        "a page scroll, or a whole tmux layout switch"),
+    Row("Screen complete, p90 (ms)", "complete_ms", "p90", -1, True, ""),
+    Row("Border drag lag, median (ms): last mouse move to last paint", "drag_lag_ms", "median", -1, True,
+        "a 20-cell drag of a tmux pane border at 60 moves a second"),
+    Row("Frames shown during a border drag (of 20 moves)", "drag_paints", "median", 0, True,
+        "separate paints; never marked"),
     Row("End-to-end latency, median (ms): key to first VNC update", "e2e_latency_ms", "median", -1, True, ""),
     Row("Throughput (MB/s)", "throughput_mb_s", "median", 1, True, ""),
     Row("Time to finish, output plus drain (s)", "total_s", "median", -1, True,
@@ -239,6 +246,41 @@ def _terminal_lines(records, builds, meta):
     return lines
 
 
+def _cells(row, key, cell, builds, kinds, multi):
+    painted_twice = any(s["median"] for s in multi.get(key, {}).values())
+    best = best_build(cell, sign_for(row, key[2], {kinds.get(b) for b in cell}, painted_twice))
+    out = []
+    for b in builds:
+        text = _number(cell[b]["median"]) if b in cell else "-"
+        out.append("**%s**" % text if b == best else text)
+    return " | ".join(out)
+
+
+# The rows that matter most for daily use, gathered at the top of each display setup.
+HEADLINE_METRICS = (("tmux-5pane-type", "latency_ms"), ("tmux-5pane-load", "latency_ms"),
+                    ("tmux-5pane-load", "term_cpu_s"), ("tmux-5pane-load", "x11_bytes"),
+                    ("tmux-5pane-load", "vnc_bytes"), ("tmux-5pane-scroll", "complete_ms"),
+                    ("tmux-5pane-scroll", "term_cpu_s"), ("tmux-layout-switch", "complete_ms"),
+                    ("tmux-layout-switch", "term_cpu_s"), ("tmux-layout-switch", "x11_bytes"),
+                    ("tmux-layout-switch", "vnc_bytes"), ("tmux-border-drag", "drag_lag_ms"),
+                    ("tmux-border-drag", "term_cpu_s"), ("tmux-border-drag", "x11_bytes"),
+                    ("tmux-border-drag", "vnc_bytes"))
+
+
+def _headline(data, display, rtt, builds, kinds, multi):
+    lines = []
+    for workload, metric in HEADLINE_METRICS:
+        row, table = next((row, table) for row, table in data if row.metric == metric and row.stat == "median")
+        cell = table.get((display, rtt, workload))
+        if cell:
+            lines.append("| %s: %s | %s |" % (workload, row.title.split(":")[0], _cells(
+                row, (display, rtt, workload), cell, builds, kinds, multi)))
+    if not lines:
+        return []
+    return (["### Many panes: the headline", "", "| | " + " | ".join(builds) + " |",
+             "|---|" + "---:|" * len(builds)] + lines + [""])
+
+
 def render_summary(records, builds, meta):
     kinds = {}
     for r in records:
@@ -273,6 +315,7 @@ def render_summary(records, builds, meta):
             displays.append(d)
     for display, rtt in displays:
         lines += ["## %s%s" % (display, "" if rtt is None else " (rtt %s ms)" % rtt), ""]
+        lines += _headline(data, display, rtt, builds, kinds, multi)
         for row, table in data:
             mine = [(key[2], cell) for key, cell in table.items() if key[:2] == (display, rtt)]
             if not mine:
@@ -282,14 +325,8 @@ def render_summary(records, builds, meta):
                 lines += [row.note[0].upper() + row.note[1:] + ".", ""]
             lines += ["| workload | " + " | ".join(builds) + " |", "|---|" + "---:|" * len(builds)]
             for workload, cell in mine:
-                painted_twice = any(s["median"] for s in multi.get((display, rtt, workload), {}).values())
-                present = {kinds.get(b) for b in cell}
-                best = best_build(cell, sign_for(row, workload, present, painted_twice))
-                cells = []
-                for b in builds:
-                    text = _number(cell[b]["median"]) if b in cell else "-"
-                    cells.append("**%s**" % text if b == best else text)
-                lines.append("| %s | %s |" % (workload, " | ".join(cells)))
+                lines.append("| %s | %s |" % (workload, _cells(row, (display, rtt, workload), cell, builds,
+                                                              kinds, multi)))
             lines.append("")
     return "\n".join(lines)
 
@@ -316,9 +353,17 @@ def check_echo(registry, builds, progress=lambda line: None):
                     term.start()
                     xlat.focus(xs.display, term.window)
                     time.sleep(3.0)
-                    g = xlat.geometry(xs.display, term.window)
-                    samples = xlat.latency(xs.display, term.window, ECHO_SAMPLES, 150, detail=True,
-                                           region=(0, 0, g["width"], g["height"]), verify_pixels=True)
+                    if wl.load:                       # the logs tick during the check, as in a run
+                        open(ctx.go_path, "w").close()
+                    g, term_cells = xlat.geometry(xs.display, term.window), term.cells()
+                    # with output ticking elsewhere, only the typing pane's own area says anything
+                    area = (0, 0, g["width"], g["height"])
+                    if wl.region:
+                        cols, rows = term_cells
+                        area = runner._region_px(wl.region, {"window_px": [g["width"], g["height"]],
+                                                             "cells": [cols, rows]})
+                    samples = xlat.latency(xs.display, term.window, ECHO_SAMPLES, 300, detail=True,
+                                           region=area, verify_pixels=True)
                 seen = [s for s in samples if s["ms"] is not None]
                 counts = {"keys": len(samples), "seen": len(seen),
                           "unchanged_first": sum(1 for s in seen if s["unchanged"]),
@@ -347,6 +392,9 @@ def main(argv=None):
     parser.add_argument("--check-echo", action="store_true",
                         help="instead of measuring, check that latency times a visible change")
     args = parser.parse_args(argv)
+    # The terminals inherit LANG; without one, tmux would draw its borders and text without UTF-8.
+    if not os.environ.get("LANG", "").upper().endswith(("UTF-8", "UTF8")):
+        os.environ["LANG"] = "C.UTF-8"
     if args.preset not in runner.PRESETS:
         parser.error("unknown preset %s" % args.preset)
 

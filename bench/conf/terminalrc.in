@@ -2,6 +2,7 @@
 FontName=@FONT@
 FontUseSystem=FALSE
 FontAllowBold=TRUE
+ColorBoldIsBright=FALSE
 MiscCursorBlinks=FALSE
 MiscBell=FALSE
 MiscConfirmClose=FALSE
