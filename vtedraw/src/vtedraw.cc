@@ -14,6 +14,7 @@
 #include "attr.hh"
 #include "batch.hh"
 #include "drawing-cairo.hh"
+#include "fontmap.hh"
 #include "fonts-pangocairo.hh"
 #include "minifont.hh"
 #include "vtedefines.hh"
@@ -90,6 +91,8 @@ load(FontSpec const &spec)
     pango_font_description_set_absolute_size(desc.get(), spec.size_px * PANGO_SCALE);
 
     auto const options = make_font_options(spec);
+    vtd_shim_set_font_map(vtd::font_map(spec.antialias, spec.hint));
+    vtd::CurrentConfig const current{spec.antialias, spec.hint};
     auto draw = std::make_unique<DrawingCairo>();
     draw->set_scale_factor(spec.scale_factor);
     /* The shim ignores the widget. */
@@ -266,11 +269,11 @@ struct VtdContext {
         clip_changed();
     }
 
+    bool prepare_cache() { return caching && prepare_shapes(); }
+
     /* Caching assumes whole pixels. */
-    bool prepare_cache()
+    bool prepare_shapes()
     {
-        if (!caching)
-            return false;
         cairo_matrix_t m;
         cairo_get_matrix(cr, &m);
         double sx = 1, sy = 1;
@@ -625,7 +628,12 @@ VtdContext::draw_cells(VtdCell const *cells, size_t n, VtdStyle const &style)
 
         auto const curl = [&](int x, double y, int columns) {
             note_undercurl();
-            if (!cached) {
+            /* VTE antialiases the curl whatever the target says; only its
+             * cached shape can be cut to two levels, so that is used even
+             * without caching. */
+            bool const two_level =
+                spec.antialias == VTD_ANTIALIAS_NONE && (cached || prepare_shapes());
+            if (!cached && !two_level) {
                 d.draw_undercurl(x, y, thickness, columns, spec.scale_factor, &dc);
                 return;
             }
@@ -656,6 +664,8 @@ VtdContext::draw_cells(VtdCell const *cells, size_t n, VtdStyle const &style)
                     });
                 }
             }
+            if (!cached)
+                flush();
         };
 
         for (size_t i = 0; i < n;) {
@@ -767,6 +777,9 @@ drawing(VtdContext *ctx, F &&f) noexcept
             return;
         cairo_save(ctx->cr);
         cairo_new_path(ctx->cr);
+        /* For what VTE draws as paths: box corners, diagonals and the like. */
+        if (ctx->spec.antialias == VTD_ANTIALIAS_NONE)
+            cairo_set_antialias(ctx->cr, CAIRO_ANTIALIAS_NONE);
         try {
             f(*d);
         } catch (...) {
@@ -847,6 +860,7 @@ vtd_set_font(VtdContext *ctx, const VtdFont *font)
 
         /* Build aside, so a failure leaves the context as it was. */
         auto draw = load(spec);
+        vtd::CurrentConfig const current{spec.antialias, spec.hint};
         auto const metrics = compute_metrics(*draw);
         draw->set_cairo(ctx->cr);
         ctx->set_drawer(std::move(draw));
@@ -1016,6 +1030,8 @@ vtd_draw_cells(VtdContext *ctx, const VtdCell *cells, size_t n_cells, const VtdS
     if (!cells || !style || n_cells == 0)
         return;
     drawing(ctx, [&](DrawingCairo &) {
+        /* Characters are looked up as they are first drawn. */
+        vtd::CurrentConfig const current{ctx->spec.antialias, ctx->spec.hint};
         if (std::all_of(cells, cells + n_cells, in_range)) {
             ctx->draw_cells(cells, n_cells, *style);
         } else {

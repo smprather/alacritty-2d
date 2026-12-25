@@ -702,6 +702,12 @@ ShapeCache::get(cairo_t *cr, ShapeKey key, int x, int y, int width, int height, 
         }
     }
 
+    /* VTE draws the undercurl on a surface of its own, always antialiased. */
+    if ((key.what & UNDERCURL) && antialias == CAIRO_ANTIALIAS_NONE) {
+        for (auto &a : c.a)
+            a = a >= 96 ? 255 : 0;
+    }
+
     Shape shape;
     if (c.pure) {
         auto ink = bounds(c);

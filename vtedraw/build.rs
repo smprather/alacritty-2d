@@ -24,7 +24,8 @@ fn main() {
         .collect();
     sources.sort();
 
-    let libs = ["cairo", "pango", "pangocairo", "glib-2.0", "gobject-2.0"];
+    let libs =
+        ["cairo", "fontconfig", "pango", "pangocairo", "pangoft2", "glib-2.0", "gobject-2.0"];
     let probe = |metadata: bool| -> Vec<pkg_config::Library> {
         libs.iter()
             .map(|lib| {
@@ -52,6 +53,7 @@ fn main() {
         .files(sources)
         .file(manifest.join("shim/shim.cc"))
         .file(manifest.join("src/batch.cc"))
+        .file(manifest.join("src/fontmap.cc"))
         .file(manifest.join("src/vtedraw.cc"));
     for library in probe(false) {
         for path in library.include_paths.iter().filter(|p| p.as_os_str() != "/usr/include") {

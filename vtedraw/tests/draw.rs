@@ -395,3 +395,106 @@ fn retargeting_and_drop() {
     assert_eq!(status.to_str(), Ok("no error has occurred"));
     drop(ctx);
 }
+
+/// White text on black: ASCII in all four faces, then box corners, diagonals,
+/// an undercurl and CJK from a fallback font.
+fn sample(antialias: Antialias, hint: Hint, caching: bool) -> (Vec<u32>, Vec<u32>) {
+    let mut ctx = Context::new().expect("context");
+    assert!(ctx.set_font(&Font { antialias, hint, ..font(16.0) }));
+    ctx.set_caching(caching);
+    let width = ctx.metrics().cell_width;
+    let draw = |ctx: &mut Context, text: &str, columns: i32, style: &Style| {
+        let chars: Vec<[char; 1]> = text.chars().map(|c| [c]).collect();
+        let cells: Vec<Cell> = chars
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Cell { chars: c, x: i as i32 * columns * width, y: Y, columns })
+            .collect();
+        let image = Image::new();
+        // SAFETY: the image is detached before it is dropped.
+        unsafe { ctx.set_target(image.cr) };
+        ctx.clear(0, 0, W, H, BLACK, 1.0);
+        ctx.draw_cells(&cells, style);
+        let pixels = image.all();
+        // SAFETY: detaching is always valid.
+        unsafe { ctx.set_target(std::ptr::null_mut()) };
+        pixels
+    };
+
+    let mut ascii = Vec::new();
+    for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+        let style = Style { bold, italic, ..plain() };
+        ascii.extend(draw(&mut ctx, "Wag@%&4/?", 1, &style));
+    }
+    let mut other = draw(&mut ctx, "╭╮╯╰╱╲╳", 1, &plain());
+    let curly = Style { underline: Underline::Curly, ..plain() };
+    other.extend(draw(&mut ctx, "      ", 1, &curly));
+    other.extend(draw(&mut ctx, "漢字한", 2, &plain()));
+    (ascii, other)
+}
+
+fn colours(pixels: &[u32]) -> std::collections::BTreeSet<u32> {
+    pixels.iter().copied().collect()
+}
+
+fn grey(pixel: u32) -> bool {
+    let [_, r, g, b] = pixel.to_be_bytes();
+    r == g && g == b
+}
+
+#[test]
+fn antialiasing_choice() {
+    let two = [0xff000000, 0xffffffff].into();
+    // The order matters: a later choice must not get an earlier one's glyphs.
+    for caching in [true, false] {
+        for hint in [Hint::Default, Hint::None, Hint::Full] {
+            let (ascii, other) = sample(Antialias::None, hint, caching);
+            assert_eq!(colours(&ascii), two, "{hint:?} {caching}");
+            assert_eq!(colours(&other), two, "{hint:?} {caching}");
+
+            let (ascii, other) = sample(Antialias::Gray, hint, caching);
+            assert!(colours(&ascii).len() > 16, "{hint:?} {caching}");
+            assert!(ascii.iter().chain(&other).all(|&p| grey(p)), "{hint:?} {caching}");
+
+            let (ascii, _) = sample(Antialias::Subpixel, hint, caching);
+            assert!(ascii.iter().any(|&p| !grey(p)), "{hint:?} {caching}");
+        }
+    }
+}
+
+#[test]
+fn hinting_choice() {
+    let draw = |hint| sample(Antialias::Gray, hint, true).0;
+    assert!(draw(Hint::None) != draw(Hint::Full));
+}
+
+/// The two tests above again, under a user configuration which says the
+/// opposite in the way that is hardest to beat.
+#[test]
+fn fontconfig_does_not_win() {
+    if std::env::var_os("VTD_HOSTILE").is_some() {
+        // "default" follows it.
+        let (ascii, _) = sample(Antialias::Default, Hint::Default, true);
+        assert_eq!(colours(&ascii).len(), 2);
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("vtedraw-fonts-{}.conf", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"<fontconfig><include>/etc/fonts/fonts.conf</include><match target="font">
+<edit name="antialias" mode="assign"><bool>false</bool></edit>
+<edit name="hinting" mode="assign"><bool>false</bool></edit>
+<edit name="hintstyle" mode="assign"><const>hintnone</const></edit>
+<edit name="rgba" mode="assign"><const>none</const></edit>
+</match></fontconfig>"#,
+    )
+    .unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "antialiasing_choice", "hinting_choice", "fontconfig_does_not_win"])
+        .env("FONTCONFIG_FILE", &path)
+        .env("VTD_HOSTILE", "1")
+        .status()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(status.success());
+}
