@@ -54,6 +54,8 @@ invocations differ by 10-17% in startup time alone (session drift on a shared ma
 comparing them would flag noise. `baseline-twin` (the same binary under another name) measures
 the remaining noise.
 
+Alacritty builds are measured beside xfce4-terminal: see [`bench/ALACRITTY.md`](bench/ALACRITTY.md).
+
 The rules that keep the harness safe on the host:
 
 - Every child gets an environment built from scratch: no Wayland, no session D-Bus, and a private

@@ -1,0 +1,45 @@
+#!/bin/sh
+# Measure xfce4-terminal, Alacritty GL and Alacritty cpu interleaved in one run, then report the
+# pairs. See bench/ALACRITTY.md.
+#   bench/compare-terminals [preset [out-dir]]        (default: compare, results/raw/<time>-compare)
+# XTRP_BUILDS picks the builds (default "xfce-ubuntu alacritty-gl alacritty-cpu"); the first one is
+# the base of the first two reports.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+preset=${1:-compare}
+out=${2:-$root/results/raw/$(date +%Y%m%d-%H%M%S)-compare}
+builds=${XTRP_BUILDS:-xfce-ubuntu alacritty-gl alacritty-cpu}
+export PYTHONPATH="$root/bench"
+
+# A directory with old records in it would mix two runs, which do not compare.
+if [ -d "$out" ] && [ -n "$(ls -A "$out")" ]; then
+    echo "$out is not empty" >&2
+    exit 2
+fi
+
+args=
+for b in $builds; do
+    args="$args --build $b"
+done
+# shellcheck disable=SC2086
+python3 -m xtrp run --preset "$preset" $args --out "$out"
+
+report() {      # report <base build> <cand build>
+    status=0
+    python3 -m xtrp report "$out" "$out" --base-build "$1" --cand-build "$2" \
+        --out "$out/$1-vs-$2.md" || status=$?
+    # 1 means "worse somewhere", which is expected between terminals.
+    [ "$status" -le 1 ] || exit "$status"
+    echo "$out/$1-vs-$2.md"
+}
+
+set -- $builds
+base=$1
+shift
+for cand in "$@"; do
+    report "$base" "$cand"
+done
+if [ $# -eq 2 ]; then
+    report "$1" "$2"
+fi
