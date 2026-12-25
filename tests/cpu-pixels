@@ -59,6 +59,7 @@ import numpy as np
 import rich_click as click
 from PIL import Image
 from Xlib import X, XK, display
+from Xlib.error import XError
 from Xlib.ext import xtest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1057,6 +1058,15 @@ class Pair:
             self.tmux.close()
 
 
+def panic_in(work):
+    for log in work.glob("*/alacritty.log"):
+        lines = log.read_text(errors="replace").splitlines()
+        for i, line in enumerate(lines):
+            if "panicked" in line:
+                return f"; {log.parent.name} {line} {lines[i + 1]}"
+    return ""
+
+
 def run(binary, options, ops, work, stats=None):
     """Returns None, or (step, images) of the first difference or failure."""
     step = -1
@@ -1081,7 +1091,12 @@ def run(binary, options, ops, work, stats=None):
             stats["copied"] = stats.get("copied", 0) + sum(n > 0 for n in frames)
         return None
     except Dead as err:
-        return step, str(err)
+        return step, str(err) + panic_in(work)
+    except (XError, ConnectionError) as err:
+        if pair and pair.tmux and not pair.tmux("list-sessions"):
+            return step, "the tmux session is gone"
+        # A window which is gone: the terminal usually died.
+        return step, f"{type(err).__name__}; logs in {work}" + panic_in(work)
     finally:
         if pair:
             pair.close()
@@ -1179,7 +1194,7 @@ def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, without)
             )
             continue
         if result[1] == "the tmux session is gone":
-            # tmux 3.4 segfaults on some of this; nothing to do with the renderer.
+            # tmux 3.4 segfaults on some of this, or just quits; not the renderer.
             click.echo(f"seed {seed} {options['mode']}: tmux itself died at step {result[0]}, not counted")
             continue
         failures += 1
