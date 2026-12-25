@@ -77,6 +77,12 @@ const BACKWARD_SEARCH_LABEL: &str = "Backward Search: ";
 /// The character used to shorten the visible text like uri preview or search regex.
 const SHORTENER: char = '…';
 
+/// How long after input new output is taken for its echo, and drawn without waiting for the
+/// frame tick. About one frame, so that nothing changes without input.
+const ECHO_WINDOW: Duration = Duration::from_millis(16);
+/// The least time between such frames, to bound what flooding output costs.
+const MIN_EARLY_SPACING: Duration = Duration::from_millis(3);
+
 /// How soon to first look at the CPU renderer's connection after a frame.
 const CANVAS_DELAY: Duration = Duration::from_millis(2);
 /// The longest wait between looks while the server is merely slow. A frame which was put off
@@ -1480,6 +1486,31 @@ impl Display {
         }
     }
 
+    /// Draw new output soon instead of with the next frame tick, if it likely answers what
+    /// the user just did.
+    ///
+    /// Only for the CPU renderer, where nothing waits for vertical blank anyway.
+    pub fn hurry_frame(&mut self, scheduler: &mut Scheduler, input_at: Option<Instant>) {
+        if !matches!(*self.backend, Backend::Cpu(_))
+            || self.window.has_frame
+            || input_at.is_none_or(|at| at.elapsed() >= ECHO_WINDOW)
+        {
+            return;
+        }
+
+        match MIN_EARLY_SPACING.checked_sub(self.presented_at.elapsed()) {
+            None => self.window.has_frame = true,
+            // Too soon after the last one, so move the tick up.
+            Some(wait) => {
+                let window_id = self.window.id();
+                let timer_id = TimerId::new(Topic::Frame, window_id);
+                let event = Event::new(EventType::Frame, window_id);
+                scheduler.unschedule(timer_id);
+                scheduler.schedule(event, wait, false, timer_id);
+            },
+        }
+    }
+
     /// Whether a frame may be drawn now. If not, an [`EventType::Canvas`] will follow.
     pub fn frame_ready(&mut self, scheduler: &mut Scheduler) -> bool {
         let Backend::Cpu(cpu) = &mut *self.backend else { return true };
@@ -1536,6 +1567,14 @@ impl Display {
         // Mark that we've used a frame.
         self.window.has_frame = false;
 
+        // A frame drawn early leaves the tick which is already on its way. Computing another
+        // would push the ticks further into the future with every such frame.
+        let window_id = self.window.id();
+        let timer_id = TimerId::new(Topic::Frame, window_id);
+        if scheduler.scheduled(timer_id) {
+            return;
+        }
+
         // Get the display vblank interval.
         let monitor_vblank_interval = 1_000_000.
             / self
@@ -1550,8 +1589,6 @@ impl Display {
 
         let swap_timeout = self.frame_timer.compute_timeout(monitor_vblank_interval);
 
-        let window_id = self.window.id();
-        let timer_id = TimerId::new(Topic::Frame, window_id);
         let event = Event::new(EventType::Frame, window_id);
 
         scheduler.schedule(event, swap_timeout, false, timer_id);

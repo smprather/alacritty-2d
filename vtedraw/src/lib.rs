@@ -335,7 +335,8 @@ impl Context {
             for &(x, y, w, h) in rects {
                 cairo_sys::cairo_rectangle(cr, x.into(), y.into(), w.into(), h.into());
             }
-            cairo_sys::cairo_set_source_surface(cr, cairo_sys::cairo_get_target(offscreen.cr), 0., 0.);
+            let surface = cairo_sys::cairo_get_target(offscreen.cr);
+            cairo_sys::cairo_set_source_surface(cr, surface, 0., 0.);
             cairo_sys::cairo_set_operator(cr, cairo_sys::OPERATOR_SOURCE);
             cairo_sys::cairo_fill(cr);
             cairo_sys::cairo_restore(cr);

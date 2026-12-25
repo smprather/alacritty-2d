@@ -2,6 +2,7 @@
 
 use crate::ConfigMonitor;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::min;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -418,6 +419,10 @@ impl ApplicationHandler<Event> for Processor {
             (EventType::Terminal(TerminalEvent::Wakeup), Some(window_id)) => {
                 if let Some(window_context) = self.windows.get_mut(window_id) {
                     window_context.dirty = true;
+                    // The echo of a keypress shouldn't wait behind other output for the
+                    // next frame.
+                    let input_at = window_context.input_at.get();
+                    window_context.display.hurry_frame(&mut self.scheduler, input_at);
                     if window_context.display.window.has_frame {
                         window_context.display.window.request_redraw();
                     }
@@ -699,6 +704,8 @@ pub struct ActionContext<'a, N, T> {
     pub search_state: &'a mut SearchState,
     pub inline_search_state: &'a mut InlineSearchState,
     pub dirty: &'a mut bool,
+    /// When the user last sent something to the program.
+    pub input_at: &'a Cell<Option<Instant>>,
     pub occluded: &'a mut bool,
     pub preserve_title: bool,
     #[cfg(not(windows))]
@@ -710,6 +717,7 @@ pub struct ActionContext<'a, N, T> {
 impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionContext<'a, N, T> {
     #[inline]
     fn write_to_pty<B: Into<Cow<'static, [u8]>>>(&self, val: B) {
+        self.input_at.set(Some(Instant::now()));
         self.notifier.notify(val);
     }
 
@@ -1924,10 +1932,11 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             self.ctx.clipboard.store(clipboard_type, content);
                         }
                     },
+                    // Replies to the program's queries are not input of the user's.
                     TerminalEvent::ClipboardLoad(clipboard_type, format) => {
                         if self.ctx.terminal.is_focused {
                             let text = format(self.ctx.clipboard.load(clipboard_type).as_str());
-                            self.ctx.write_to_pty(text.into_bytes());
+                            self.ctx.notifier.notify(text.into_bytes());
                         }
                     },
                     TerminalEvent::ColorRequest(index, format) => {
@@ -1937,13 +1946,13 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             None if index == NamedColor::Cursor as usize => return,
                             None => self.ctx.display.colors[index],
                         };
-                        self.ctx.write_to_pty(format(color.0).into_bytes());
+                        self.ctx.notifier.notify(format(color.0).into_bytes());
                     },
                     TerminalEvent::TextAreaSizeRequest(format) => {
                         let text = format(self.ctx.size_info().into());
-                        self.ctx.write_to_pty(text.into_bytes());
+                        self.ctx.notifier.notify(text.into_bytes());
                     },
-                    TerminalEvent::PtyWrite(text) => self.ctx.write_to_pty(text.into_bytes()),
+                    TerminalEvent::PtyWrite(text) => self.ctx.notifier.notify(text.into_bytes()),
                     TerminalEvent::MouseCursorDirty => self.reset_mouse_cursor(),
                     TerminalEvent::CursorBlinkingChange => self.ctx.update_cursor_blinking(),
                     TerminalEvent::Exit | TerminalEvent::ChildExit(_) | TerminalEvent::Wakeup => (),
