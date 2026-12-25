@@ -70,6 +70,8 @@ following locations:
 4. `$HOME/.alacritty.toml`
 5. `/etc/alacritty/alacritty.toml`
 
+The configuration can also be written [in Lua](docs/lua.md).
+
 On Windows, the config file will be looked for in:
 
 * `%APPDATA%\alacritty\alacritty.toml`

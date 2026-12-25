@@ -18,6 +18,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 ### Added
 
 - macOS window menu and associated key bindings
+- Lua configuration files (`alacritty.lua`), behind the default `lua` feature
 
 ### Fixed
 
@@ -29,6 +30,7 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - Keyboard and mouse bindings missing from `alacritty msg get-config` output
 - Crash when scrolling in region while looking at scrollback
 - Freezing when searching partially truncated fullwidth characters
+- Live config reload not watching newly added imports
 
 ## 0.17.0
 
