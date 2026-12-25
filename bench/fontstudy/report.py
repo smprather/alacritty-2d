@@ -46,10 +46,10 @@ def _stats(record):
     return out
 
 
-def load(out):
+def load(out, sub="runs"):
     """{(mode, transport label, config, workload): [stats of each repetition]} and the failures."""
     data, errors = collections.defaultdict(list), []
-    for path in sorted(glob.glob(os.path.join(out, "runs", "*.json"))):
+    for path in sorted(glob.glob(os.path.join(out, sub, "*.json"))):
         with open(path) as f:
             r = json.load(f)
         j = r["job"]
@@ -58,6 +58,22 @@ def load(out):
             continue
         data[j["mode"], run.label(j["transport"]), j["cfg"], j["workload"]].append(_stats(r))
     return data, errors
+
+
+def nx_fresh(out):
+    """{config: {workload: bytes}} from the fresh-session NX pass."""
+    result = {}
+    for path in glob.glob(os.path.join(out, "nxbytes", "*.json")):
+        with open(path) as f:
+            result[os.path.basename(path)[:-5]] = json.load(f)
+    return result
+
+
+def nx_bytes_index(fresh, cfg, base=BASE):
+    if cfg not in fresh or base not in fresh:
+        return None
+    logs = [math.log(fresh[cfg][w] / float(fresh[base][w])) for w in fresh[base]]
+    return math.exp(sum(logs) / len(logs))
 
 
 def mean(data, key, name):
@@ -140,6 +156,9 @@ def write(out):
     except OSError:
         video = {}
     lines = []
+    checked, more = load(out, "checked")
+    errors += more
+    fresh = nx_fresh(out)
 
     limits = {(t, m): noise(data, t_label, m, CORE[t]) for t, t_label in (("vnc", "vnc"), ("nx", NX_LABEL))
               for m in MEASURES}
@@ -149,10 +168,26 @@ def write(out):
                    [[t, m] + [_fmt(None if v is None else 100 * v, "%.1f%%") for v in
                              (limits[t, m]["aa"], limits[t, m]["typical"], limits[t, m]["p90"], limits[t, m]["limit"])]
                     for t in ("vnc", "nx") for m in MEASURES])
+    aa_nx = abs((nx_bytes_index(fresh, TWIN) or 1.0) - 1)
+    nx_limit = max(0.10, aa_nx)
+    lines += ["NX bytes depend on what the session's caches hold, so the NX byte columns below come from a fresh "
+              "session per configuration instead (A/A %.1f%%, one run each; called the same within %.0f%%)."
+              % (100 * aa_nx, 100 * nx_limit), ""]
+    checked_limits = {}
+    if checked:
+        checked_limits = {m: noise(checked, "vnc", m, PAIR) for m in MEASURES}
+        lines += ["The `checked` runs (TigerVNC, scrolling and layout switches, others' CPU use watched):", ""]
+        lines += table(["figure", "A/A", "rep to rep, typical", "rep to rep, 90th pct", "called the same within"],
+                       [[m] + [_fmt(None if v is None else 100 * v, "%.1f%%") for v in
+                               (checked_limits[m]["aa"], checked_limits[m]["typical"], checked_limits[m]["p90"],
+                                checked_limits[m]["limit"])] for m in MEASURES])
 
     def three(transport, mode, cfg, workloads):
         label = "vnc" if transport == "vnc" else NX_LABEL
-        return [cell(index(data, mode, label, cfg, m, workloads), limits[transport, m]["limit"]) for m in MEASURES]
+        out = [cell(index(data, mode, label, cfg, m, workloads), limits[transport, m]["limit"]) for m in MEASURES]
+        if transport == "nx":
+            out[0] = cell(nx_bytes_index(fresh, cfg), nx_limit)
+        return out
 
     def vid(mode, cfg):
         return [cell(video_index(video, mode, cfg, e), MIN_NOISE) for e in ("x264-superfast", "vp8")] + [
@@ -169,6 +204,12 @@ def write(out):
     header = ["family", "cell px", "ink px/cell", "edges/cell", "VNC bytes", "VNC CPU", "VNC time", "NX bytes",
               "NX CPU", "NX time", "H.264 bytes", "VP8 bytes", "H.264 CPU"]
     lines += table(header, rows)
+    if checked:
+        lines += ["## CPU and time, checked runs (TigerVNC, scrolling and layout switches, same cells)", ""]
+        lines += table(["config", "terminal + X server CPU", "time to screen complete"],
+                       [[c, cell(index(checked, "grid", "vnc", c, "cpu", PAIR), checked_limits["cpu"]["limit"]),
+                         cell(index(checked, "grid", "vnc", c, "time", PAIR), checked_limits["time"]["limit"])]
+                        for c in fonts.family_configs() + fonts.mode_configs((BASE,))])
 
     lines += ["## Families at 12 pt: the same window (maximised, 1920x1080)", "",
               "tmux fills the grid that fits, so a font with small cells shows, and sends, more text.", ""]
@@ -192,8 +233,9 @@ def write(out):
             row = [family, mode, "%.1f" % looks[name]["edges_per_cell"], looks[name]["colours"]]
             row += [cell(index(data, "grid", "vnc", name, m, PAIR, family), limits["vnc", m]["limit"])
                     for m in MEASURES]
+            row += [cell(nx_bytes_index(fresh, name, family), nx_limit) if family == BASE else "-"]
             row += [cell(index(data, "grid", NX_LABEL, name, m, PAIR, family), limits["nx", m]["limit"])
-                    for m in MEASURES]
+                    for m in MEASURES[1:]]
             if family == BASE:
                 row += [cell(video_index(video, "grid", name, e), MIN_NOISE) for e in ("x264-superfast", "vp8")]
                 for encoder in ("x264-superfast", "vp8"):

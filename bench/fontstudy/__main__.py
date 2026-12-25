@@ -3,7 +3,7 @@ desktop? Stages, in order (all by default):
 
   looks    cell sizes, ink per cell, the font really in use, the comparison sheet   (not timed, 2 min)
   timed    latency, CPU and bytes on TigerVNC and on nxagent/nxproxy               (about 75 min)
-  checked  CPU and time again where they matter most, with others' CPU use watched  (about 10 min)
+  checked  CPU and time again where they matter most, with others' CPU use watched  (about 13 min)
   nxbytes  NX bytes, each configuration from a fresh session; not timed           (about 8 min)
   video    bytes, encoder CPU and text quality of an H.264 / VP8 desktop stream    (about 15 min)
   report   <out>/tables.md from whatever has been measured
