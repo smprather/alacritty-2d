@@ -761,6 +761,10 @@ impl<T> Term<T> {
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= TermMode::ALT_SCREEN;
+
+        // The vi mode cursor may be in history which the other screen does not have.
+        self.vi_mode_cursor.point.line =
+            self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Grid);
         self.selection = None;
         self.mark_fully_damaged();
     }
@@ -2635,6 +2639,24 @@ mod tests {
         term.scroll_display(Scroll::PageDown);
         assert_eq!(term.vi_mode_cursor.point, Point::new(Line(0), Column(0)));
         assert_eq!(term.grid.display_offset(), 0);
+    }
+
+    #[test]
+    fn vi_cursor_stays_in_grid_when_swapping_to_alt_screen() {
+        let size = TermSize::new(5, 10);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        for _ in 0..20 {
+            term.newline();
+        }
+        term.toggle_vi_mode();
+        term.scroll_display(Scroll::Top);
+        term.vi_mode_cursor.point.line = Line(-11);
+
+        // The alternate screen has no history.
+        term.swap_alt();
+
+        assert_eq!(term.vi_mode_cursor.point.line, Line(0));
+        let _ = &term.grid()[term.vi_mode_cursor.point];
     }
 
     #[test]
