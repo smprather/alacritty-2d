@@ -15,11 +15,7 @@ mod yaml;
 /// Handle migration.
 pub fn migrate(options: MigrateOptions) {
     // Find configuration file path.
-    let config_path = options
-        .config_file
-        .clone()
-        .or_else(|| config::installed_config("toml"))
-        .or_else(|| config::installed_config("yml"));
+    let config_path = options.config_file.clone().or_else(config::default_config);
 
     // Abort if system has no installed configuration.
     let config_path = match config_path {
@@ -70,6 +66,11 @@ fn migrate_config<'a>(
         Some((prefix, suffix)) => (prefix, suffix),
         None => return Err("missing file extension".to_string()),
     };
+
+    // Rewriting a script would lose whatever it computes.
+    if suffix == "lua" {
+        return Ok(Migration::Lua(path));
+    }
 
     // Handle legacy YAML files.
     if suffix == "yml" {
@@ -250,6 +251,8 @@ enum Migration<'a> {
     Toml(&'a Path),
     /// YAML to TOML migration.
     Yaml((&'a Path, String)),
+    /// Lua files are left alone.
+    Lua(&'a Path),
 }
 
 impl Migration<'_> {
@@ -266,6 +269,10 @@ impl Migration<'_> {
                 format!("Successfully migrated import {original_path:?}")
             },
             Self::Toml(original_path) => format!("Successfully migrated {original_path:?}"),
+            Self::Lua(path) => format!(
+                "Not migrating Lua config {path:?}; Lua files are never rewritten.\nUse \
+                 `--config-file` to migrate a TOML file."
+            ),
         }
     }
 
@@ -274,6 +281,7 @@ impl Migration<'_> {
         match self {
             Self::Toml(path) => path.to_string_lossy().into(),
             Self::Yaml((_, path)) => path.into(),
+            Self::Lua(path) => path.to_string_lossy().into(),
         }
     }
 }
@@ -325,6 +333,30 @@ root_value = 3
         "#;
 
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn migrate_leaves_lua_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("alacritty.toml");
+        let lua_path = dir.path().join("import.lua");
+        let lua = "return { live_config_reload = true }";
+        fs::write(&toml_path, "import = ['import.lua']").unwrap();
+        fs::write(&lua_path, lua).unwrap();
+
+        let options = MigrateOptions {
+            config_file: None,
+            dry_run: false,
+            skip_imports: false,
+            skip_renames: false,
+            silent: true,
+        };
+        for path in [&lua_path, &toml_path] {
+            migrate_config(&options, path, config::IMPORT_RECURSION_LIMIT).unwrap();
+        }
+
+        assert_eq!(fs::read_to_string(lua_path).unwrap(), lua);
+        assert!(fs::read_to_string(toml_path).unwrap().contains("[general]"));
     }
 
     #[test]

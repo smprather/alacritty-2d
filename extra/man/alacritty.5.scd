@@ -2,12 +2,14 @@ ALACRITTY(5)
 
 # NAME
 
-Alacritty - TOML configuration file format.
+Alacritty - TOML and Lua configuration file format.
 
 # SYNTAX
 
 Alacritty's configuration file uses the TOML format. The format's specification
 can be found at _https://toml.io/en/v1.1.0_.
+
+It can be written in Lua instead, see *LUA*.
 
 # LOCATION
 
@@ -23,6 +25,33 @@ following locations on UNIX systems:
 On Windows, the config file will be looked for in:
 
 . _%APPDATA%\\alacritty\\alacritty.toml_
+
+In each of these locations, _alacritty.lua_ is used instead if it exists.
+
+# LUA
+
+A config file ending in _.lua_ is run as a Lua 5.4 script, which must return a
+table with the same keys as the TOML file. The settings in this document apply
+to both formats.
+
+	Example:
+		local size = alacritty.hostname == _"workbox"_ and 14 or 11++
+return { font = { size = size } }
+
+*require* searches the config file's directory and its _lua/_ subdirectory,
+then the system Lua directories. Every Lua file loaded is watched for live
+reload. *general.import* may name both _.toml_ and _.lua_ files.
+
+The *alacritty* module, also a global, provides _config_dir_, _config_file_,
+_home_dir_, _hostname_, _os_, _version_, _log_info_, _log_warn_, _log_error_ and
+_merge(a, b)_, which deep-merges two tables: maps merge, lists are appended and
+otherwise _b_ wins.
+
+An empty table is an empty list for _args_, _bindings_, _import_,
+_indexed_colors_ and _hints.enabled_, and an empty map elsewhere. Integer
+settings do not accept floats, which _/_ always produces.
+
+A script is stopped after 5 seconds or when using more than 256 MiB of memory.
 
 # GENERAL
 
