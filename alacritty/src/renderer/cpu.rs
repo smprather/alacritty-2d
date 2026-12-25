@@ -3,6 +3,7 @@
 //! The pixmap keeps its content between frames, so a frame only repaints the
 //! viewport lines which were damaged, and only copies those to the window.
 
+use std::env;
 use std::ops::Range;
 
 use log::{debug, error};
@@ -32,6 +33,9 @@ pub struct CpuRenderer {
     /// Nothing in the back pixmap can be reused for the next frame.
     stale: bool,
 
+    /// Repaint every frame completely, to have something to compare partial repaints against.
+    force_full: bool,
+
     /// The current frame repainted the whole window.
     full_frame: bool,
 
@@ -50,6 +54,7 @@ impl CpuRenderer {
             metrics,
             scale_factor: 1,
             stale: true,
+            force_full: env::var_os("ALACRITTY_CPU_FULL_REPAINT").is_some_and(|v| v == "1"),
             full_frame: true,
             painted: Vec::new(),
         };
@@ -215,7 +220,7 @@ impl CpuRenderer {
 
         let overflow = (self.metrics.overflow_top > 0, self.metrics.overflow_bottom > 0);
 
-        self.full_frame = self.stale || damage.is_full();
+        self.full_frame = self.force_full || self.stale || damage.is_full();
         self.stale = false;
 
         // Scrolling by copy belongs here: move the pixmap with `Canvas::scroll`, then only mark
