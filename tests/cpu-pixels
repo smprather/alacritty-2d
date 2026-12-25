@@ -75,7 +75,8 @@ class Side:
     def __init__(self, binary, full, options, work, command=None):
         self.command = command
         self.conn = None
-        self.work = work / ("reference" if full else "subject")
+        name = "reference" if full else "subject"
+        self.work = work / (name + "-control" if full and (work / name).exists() else name)
         self.work.mkdir(parents=True, exist_ok=True)
         self.procs = []
         self.log = self.work / "alacritty.log"
@@ -764,7 +765,8 @@ class Pair:
             if options.get("mode") == "tmux":
                 self.tmux = Tmux(work)
                 command = self.tmux.attach
-            for full in (False, True):
+            # A control run has two references: a difference then isn't the renderer's.
+            for full in (os.environ.get("CPU_PIXELS_CONTROL") == "1", True):
                 self.sides.append(Side(binary, full, options, work, command))
             self.apply(["resize", 700, 450])
             self.apply(["focus", True])
@@ -1010,6 +1012,16 @@ class Pair:
                 return now
             time.sleep(interval)
 
+    def refresh(self):
+        """Have tmux send each terminal its whole screen again.
+
+        Its two clients can get different bytes, and now and then end up showing
+        different things around wide characters. That heals here. Stale pixels
+        don't: the renderer leaves cells alone which get what they already had.
+        """
+        for client in self.tmux("list-clients", "-F", "#{client_name}").split():
+            self.tmux("refresh-client", "-t", client)
+
     def check(self):
         for side in self.sides:
             if side.term.poll() is not None:
@@ -1033,6 +1045,11 @@ def run(binary, options, ops, work, stats=None):
         for step, op in enumerate(ops):
             pair.apply(op)
             images = pair.compare()
+            if images and pair.tmux:
+                pair.refresh()
+                images = pair.compare()
+                if not images and stats is not None:
+                    stats["healed"] = stats.get("healed", 0) + 1
             pair.check()
             if images:
                 return step, images
@@ -1136,6 +1153,7 @@ def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, without)
             click.echo(
                 f"seed {seed} {options['mode']}: {steps} steps identical ({took:.0f}s, "
                 f"{stats.get('copied', 0)}/{stats.get('frames', 0)} frames scrolled by copy)"
+                + (f"; {stats['healed']} tmux client differences" if stats.get("healed") else "")
             )
             continue
         if result[1] == "the tmux session is gone":
