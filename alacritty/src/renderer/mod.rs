@@ -24,6 +24,7 @@ use crate::renderer::rects::{RectRenderer, RenderRect};
 use crate::renderer::shader::ShaderError;
 
 pub mod cpu;
+mod cpu_diff;
 pub mod platform;
 pub mod rects;
 mod shader;

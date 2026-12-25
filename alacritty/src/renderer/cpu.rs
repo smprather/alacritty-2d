@@ -1,15 +1,16 @@
 //! Software renderer which draws with VTE's Cairo code into an X11 back pixmap.
 //!
-//! The pixmap keeps its content between frames, and what each line of it shows is
-//! remembered. A frame compares that with what it should show: lines which moved
-//! are copied, which VNC servers can pass on cheaply, and only lines which are
-//! still wrong get painted. Terminal damage isn't needed for any of that.
+//! The pixmap keeps its content between frames, and what every cell of it shows
+//! is remembered. A frame compares that with what it should show: rectangles
+//! which moved are copied, which VNC servers can pass on cheaply, and only what
+//! is still wrong gets painted and sent to the window. Terminal damage isn't
+//! needed for any of that.
 
+use std::collections::HashMap;
 use std::env;
 use std::ops::{Range, RangeInclusive};
-use std::rc::Rc;
 
-use log::{debug, error, trace};
+use log::{Level, debug, error, log_enabled, trace};
 use winit::raw_window_handle::RawWindowHandle;
 
 use alacritty_terminal::grid::Dimensions;
@@ -20,14 +21,12 @@ use crate::display::SizeInfo;
 use crate::display::color::Rgb;
 use crate::display::content::RenderableCell;
 use crate::renderer::Error;
+use crate::renderer::cpu_diff::{self, Key};
 use crate::renderer::rects::RenderRect;
 
 /// Frames the server may be behind before drawing is put off. One is normal, and
 /// waiting for it would delay the echo of a keypress.
 const MAX_FRAMES_PENDING: usize = 2;
-
-/// Lines which have to be saved by a scroll to be worth it.
-const MIN_LINES_SAVED: i32 = 2;
 
 /// Glyphs whose fill patterns are anchored to the window instead of the cell, so
 /// their pixels change when moved. See `MinifontCache::draw_graphic`.
@@ -35,6 +34,12 @@ const ANCHORED: [RangeInclusive<char>; 2] = ['\u{1fb95}'..='\u{1fb99}', '\u{1cc4
 
 /// The patterns repeat every this many pixels.
 const PATTERN_PERIOD: i32 = 8;
+
+/// Marks the ids of cells with such a glyph.
+const ANCHORED_ID: u32 = 1 << 31;
+
+/// Forget all ids once this many have been handed out.
+const MAX_IDS: usize = 1 << 17;
 
 /// CPU drawing state of one window.
 pub struct CpuRenderer {
@@ -56,9 +61,12 @@ pub struct CpuRenderer {
     /// What everything but the cells was, for the content of the back pixmap.
     look: Option<Look>,
 
-    /// The content of each band of the back pixmap: the padding above the grid,
-    /// the viewport lines, and the padding below. `None` must be repainted.
-    shown: Vec<Option<Band>>,
+    /// Short names for cells, to compare them quickly.
+    ids: Ids,
+
+    /// What each unit of the back pixmap shows: the padding around the grid and
+    /// the cells. `None` must be repainted.
+    shown: Vec<Option<Key>>,
 }
 
 /// Everything besides cells which changes the pixels of a frame.
@@ -84,65 +92,122 @@ enum Overlay {
     Rects(Vec<RenderRect>),
 }
 
-/// What determines the pixels of a band: its own line, and the neighbours whose
-/// text reaches into it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Band {
-    above: Rc<Line>,
-    own: Rc<Line>,
-    below: Rc<Line>,
-}
-
-impl Band {
-    fn anchored(&self) -> bool {
-        self.above.anchored || self.own.anchored || self.below.anchored
-    }
-}
-
-/// The parts of a line's cells which change its pixels.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Line {
-    glyphs: Vec<Glyph>,
-    anchored: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Glyph {
-    column: usize,
     character: char,
     flags: Flags,
-    fg: Rgb,
-    bg: Rgb,
-    underline: Rgb,
+    fg: [u8; 3],
+    bg: [u8; 3],
+    underline: [u8; 3],
     bg_alpha: u32,
     zerowidth: Vec<char>,
+    /// The second column of a wide character.
+    tail: bool,
 }
 
-impl Line {
-    fn new(cells: &[RenderableCell]) -> Self {
-        let glyphs: Vec<_> = cells
-            .iter()
-            .map(|cell| Glyph {
-                column: cell.point.column.0,
-                character: cell.character,
-                flags: cell.flags,
-                fg: cell.fg,
-                bg: cell.bg,
-                underline: cell.underline,
-                bg_alpha: cell.bg_alpha.to_bits(),
-                zerowidth: cell
-                    .extra
-                    .as_ref()
-                    .and_then(|extra| extra.zerowidth.clone())
-                    .unwrap_or_default(),
-            })
-            .collect();
-        let anchored = glyphs
-            .iter()
-            .any(|glyph| ANCHORED.iter().any(|range| range.contains(&glyph.character)));
-
-        Self { glyphs, anchored }
+impl Glyph {
+    fn new(cell: &RenderableCell) -> Self {
+        Self {
+            character: cell.character,
+            flags: cell.flags,
+            fg: channels(cell.fg),
+            bg: channels(cell.bg),
+            underline: channels(cell.underline),
+            bg_alpha: cell.bg_alpha.to_bits(),
+            zerowidth: cell
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.zerowidth.clone())
+                .unwrap_or_default(),
+            tail: false,
+        }
     }
+}
+
+fn channels(color: Rgb) -> [u8; 3] {
+    [color.r, color.g, color.b]
+}
+
+/// Numbers for cells, and for stacks of vertically adjacent cells. 0 is empty.
+#[derive(Default)]
+struct Ids {
+    glyphs: HashMap<Glyph, u32>,
+    stacks: HashMap<[u32; 3], u32>,
+}
+
+impl Ids {
+    fn full(&self) -> bool {
+        self.glyphs.len() > MAX_IDS || self.stacks.len() > MAX_IDS
+    }
+
+    fn glyph(&mut self, glyph: Glyph) -> u32 {
+        let anchored = ANCHORED.iter().any(|range| range.contains(&glyph.character));
+        let next = self.glyphs.len() as u32 + 1;
+        let next = if anchored { next | ANCHORED_ID } else { next };
+        *self.glyphs.entry(glyph).or_insert(next)
+    }
+
+    fn stack(&mut self, stack: [u32; 3]) -> u32 {
+        if stack == [0; 3] {
+            return 0;
+        }
+        let anchored = stack.iter().fold(0, |bits, id| bits | (id & ANCHORED_ID));
+        let next = (self.stacks.len() as u32 + 1) | anchored;
+        *self.stacks.entry(stack).or_insert(next)
+    }
+
+    /// The ids of one line's units.
+    fn line(&mut self, row: &[RenderableCell], units: usize) -> Vec<u32> {
+        let mut line = vec![0; units];
+        for cell in row {
+            // Unit 0 is the left padding.
+            let unit = cell.point.column.0 + 1;
+            if unit + 1 >= units {
+                break;
+            }
+            let mut glyph = Glyph::new(cell);
+            line[unit] = self.glyph(glyph.clone());
+            if cell.flags.contains(Flags::WIDE_CHAR) && unit + 2 < units {
+                // A spacer with its own colors, like below the cursor, follows and replaces this.
+                glyph.tail = true;
+                line[unit + 1] = self.glyph(glyph);
+            }
+        }
+        line
+    }
+
+    /// The keys of all units, band by band.
+    fn keys(&mut self, layout: &Layout, rows: &[&[RenderableCell]]) -> Vec<Key> {
+        let units = layout.units();
+        let lines: Vec<_> = rows.iter().map(|row| self.line(row, units)).collect();
+
+        let mut keys = Vec::with_capacity(layout.bands() * units);
+        let mut stacks = vec![0; units];
+        for band in 0..layout.bands() {
+            let line = |line: Option<usize>| line.and_then(|line| lines.get(line));
+            // The line of this band, and those whose text reaches into it.
+            let own = line(band.checked_sub(1));
+            let above = line(band.checked_sub(2).filter(|_| layout.overflow_bottom > 0));
+            let below = line(Some(band).filter(|_| layout.overflow_top > 0));
+
+            for (unit, stack) in stacks.iter_mut().enumerate() {
+                let at = |line: Option<&Vec<u32>>| line.map_or(0, |line| line[unit]);
+                *stack = self.stack([at(above), at(own), at(below)]);
+            }
+            keys.extend((0..units).map(|unit| {
+                let at = |unit: Option<usize>| {
+                    unit.and_then(|unit| stacks.get(unit)).copied().unwrap_or(0)
+                };
+                [at(unit.checked_sub(1)), at(Some(unit)), at(Some(unit + 1))]
+            }));
+        }
+
+        keys
+    }
+}
+
+fn movable(key: &Key, dy: i32) -> bool {
+    dy % PATTERN_PERIOD == 0 || key.iter().all(|id| id & ANCHORED_ID == 0)
 }
 
 /// Where things are in the window, in pixels.
@@ -150,8 +215,11 @@ impl Line {
 struct Layout {
     width: i32,
     height: i32,
+    left: i32,
     top: i32,
+    cell_width: i32,
     cell_height: i32,
+    columns: usize,
     lines: usize,
     overflow_top: i32,
     overflow_bottom: i32,
@@ -174,17 +242,46 @@ impl Layout {
         self.lines + 2
     }
 
-    /// Pixels the text of a line may cover.
+    /// Left and right edge of a unit. Unit 0 is the left padding, then come the columns.
+    fn unit(&self, unit: usize) -> (i32, i32) {
+        let edge = |column: usize| self.left + column as i32 * self.cell_width;
+        let (left, right) = match unit {
+            0 => (0, self.left),
+            unit if unit <= self.columns => (edge(unit - 1), edge(unit)),
+            _ => (edge(self.columns), self.width),
+        };
+        let left = left.clamp(0, self.width);
+        (left, right.clamp(left, self.width))
+    }
+
+    fn units(&self) -> usize {
+        self.columns + 2
+    }
+
+    /// Pixels covered by a rectangle of units.
+    fn rect(&self, bands: &Range<usize>, units: &Range<usize>) -> x11canvas::Rect {
+        let (x, right) = (self.unit(units.start).0, self.unit(units.end - 1).1);
+        let (y, bottom) = (self.band(bands.start).0, self.band(bands.end - 1).1);
+        x11canvas::Rect { x, y, width: right - x, height: bottom - y }
+    }
+
+    /// Pixels the text of a line may cover vertically.
     fn text_span(&self, line: usize) -> (i32, i32) {
         let top = self.top + line as i32 * self.cell_height;
         (top - self.overflow_top, top + self.cell_height + self.overflow_bottom)
     }
 
-    /// Set the flags of all bands with pixels in `top..bottom`.
-    fn touch(&self, bands: &mut [bool], top: i32, bottom: i32) {
-        for (band, touched) in bands.iter_mut().enumerate() {
-            let (band_top, band_bottom) = self.band(band);
-            *touched |= top.max(band_top) < bottom.min(band_bottom);
+    /// Set the flags of all units with pixels in the rectangle.
+    fn touch(&self, set: &mut [bool], x: Range<i32>, y: Range<i32>) {
+        let overlaps = |(start, end): (i32, i32), other: &Range<i32>| {
+            start.max(other.start) < end.min(other.end)
+        };
+        for (band, line) in set.chunks_mut(self.units()).enumerate() {
+            if overlaps(self.band(band), &y) {
+                for (unit, set) in line.iter_mut().enumerate() {
+                    *set |= overlaps(self.unit(unit), &x);
+                }
+            }
         }
     }
 }
@@ -202,6 +299,7 @@ impl CpuRenderer {
             force_full: env::var_os("ALACRITTY_CPU_FULL_REPAINT").is_some_and(|v| v == "1"),
             frame: None,
             look: None,
+            ids: Ids::default(),
             shown: Vec::new(),
         };
 
@@ -406,13 +504,17 @@ impl CpuRenderer {
         let layout = Layout {
             width,
             height,
+            left: size.padding_x() as i32,
             top: size.padding_y() as i32,
+            cell_width: (size.cell_width() as i32).max(1),
             cell_height,
+            columns: size.columns(),
             lines: size.screen_lines(),
             // Text is clipped to this, so it never reaches further than one line.
             overflow_top: self.metrics.overflow_top.clamp(0, cell_height),
             overflow_bottom: self.metrics.overflow_bottom.clamp(0, cell_height),
         };
+        let units = layout.units();
 
         // Cells arrive line by line.
         let mut rows: Vec<&[RenderableCell]> = vec![&[]; layout.lines];
@@ -421,21 +523,30 @@ impl CpuRenderer {
                 *slot = row;
             }
         }
-        let bands = bands(&layout, &rows);
 
-        let mut overlaid = vec![false; layout.bands()];
+        if self.ids.full() {
+            self.ids = Ids::default();
+            self.shown.clear();
+        }
+        let new = self.ids.keys(&layout, &rows);
+
+        let mut overlaid = vec![false; new.len()];
         for overlay in &frame.overlays {
             match overlay {
                 Overlay::Cells(cells) => {
                     for row in cells.chunk_by(|a, b| a.point.line == b.point.line) {
                         let (top, bottom) = layout.text_span(row[0].point.line);
-                        layout.touch(&mut overlaid, top, bottom);
+                        // Glyphs reach at most one cell further.
+                        let first = row[0].point.column.0 as i32 - 1;
+                        let last = row.last().map_or(0, |cell| cell.point.column.0) as i32 + 3;
+                        let x = |column: i32| layout.left + column * layout.cell_width;
+                        layout.touch(&mut overlaid, x(first)..x(last), top..bottom);
                     }
                 },
                 Overlay::Rects(rects) => {
                     for rect in rects {
-                        let (_, y, _, height) = pixels(rect);
-                        layout.touch(&mut overlaid, y, y + height);
+                        let (x, y, width, height) = pixels(rect);
+                        layout.touch(&mut overlaid, x..x + width, y..y + height);
                     }
                 },
             }
@@ -447,83 +558,74 @@ impl CpuRenderer {
             background: frame.background,
             opacity: frame.opacity,
         };
-        let full = self.force_full
-            || self.look != Some(look)
-            || self.shown.len() != layout.bands();
+        let full = self.force_full || self.look != Some(look) || self.shown.len() != new.len();
         if full {
-            self.shown = vec![None; layout.bands()];
+            self.shown = vec![None; new.len()];
             self.look = Some(look);
         }
 
-        // Move lines before painting anything, while pixmap and window agree.
+        // Copy before painting anything, while pixmap and window agree.
+        let mut present = Vec::new();
         let mut copies = Vec::new();
-        let mut moved = 0;
         if !full {
-            // Only lines which are completely inside of the window can be moved.
+            // Only lines which are completely inside of the window can be copied.
             let fits = ((height - layout.top).max(0) / cell_height) as usize;
             let grid = 1..1 + layout.lines.min(fits);
-            let movable = |band: &Band, shift: isize| {
-                !band.anchored() || (shift as i32 * cell_height) % PATTERN_PERIOD == 0
-            };
-            let scroll = find_scroll(
-                &self.shown[grid.clone()],
-                &bands[grid.clone()],
-                &overlaid[grid],
-                movable,
-            );
+            let diff = cpu_diff::Frame { width: units, new: &new, overlaid: &overlaid };
+            copies = cpu_diff::find_copies(&mut self.shown, &diff, grid, |key, shift| {
+                movable(key, shift as i32 * cell_height)
+            });
+        }
 
-            if let Some(scroll) = scroll {
-                let (first, end) = (scroll.lines.start, scroll.lines.end);
-                let source = first.wrapping_add_signed(-scroll.shift)
-                    ..end.wrapping_add_signed(-scroll.shift);
-                let top = first.min(source.start);
-                let bottom = end.max(source.end);
-                let area = x11canvas::Rect {
-                    x: 0,
-                    y: layout.top + top as i32 * cell_height,
-                    width,
-                    height: (bottom - top) as i32 * cell_height,
-                };
+        let mut moved = 0;
+        for copy in &copies {
+            let dy = copy.shift as i32 * cell_height;
+            let source = copy.rows.start.wrapping_add_signed(-copy.shift);
+            let bands = copy.rows.start.min(source)
+                ..copy.rows.end.max(copy.rows.end.wrapping_add_signed(-copy.shift));
+            let area = layout.rect(&bands, &copy.columns);
+            moved += copy.rows.len() * copy.columns.len();
 
-                let Some(canvas) = &mut self.canvas else { return };
-                match canvas.scroll(area, scroll.shift as i32 * cell_height) {
-                    Ok(rest) => {
-                        copies = rest;
-                        moved = scroll.lines.len();
-                        apply_scroll(&mut self.shown[1..], &scroll, movable);
-                    },
-                    Err(err) => {
-                        debug!("Error scrolling: {err}");
-                        self.shown.fill(None);
-                    },
-                }
+            let Some(canvas) = &mut self.canvas else { return };
+            // What the window couldn't scroll is copied right away, so a following
+            // scroll doesn't move stale content.
+            let result = canvas.scroll(area, dy).and_then(|rest| {
+                canvas.present(&rest)?;
+                present.extend(rest);
+                Ok(())
+            });
+            if let Err(err) = result {
+                debug!("Error scrolling: {err}");
+                self.shown.fill(None);
             }
         }
 
-        let repaint: Vec<bool> = (0..layout.bands())
-            .map(|i| overlaid[i] || self.shown[i].as_ref() != Some(&bands[i]))
+        let repaint: Vec<bool> = (0..new.len())
+            .map(|i| overlaid[i] || self.shown[i] != Some(new[i]))
             .collect();
 
-        for block in blocks(&repaint) {
-            let top = layout.band(block.start).0;
-            let bottom = layout.band(block.end - 1).1;
-            if bottom <= top {
+        let mut painted = 0;
+        for (bands, columns) in cpu_diff::rectangles(&repaint, units) {
+            let rect = layout.rect(&bands, &columns);
+            if rect.width <= 0 || rect.height <= 0 {
                 continue;
             }
+            painted += bands.filter(|&band| band > 0 && band <= layout.lines).count()
+                * (columns.end.min(units - 1) - columns.start.max(1));
 
-            self.context.push_clip(0, top, width, bottom - top);
+            self.context.push_clip(rect.x, rect.y, rect.width, rect.height);
             self.context.clear(
-                0,
-                top,
-                width,
-                bottom - top,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
                 color(frame.background),
                 f64::from(frame.opacity),
             );
-            self.paint_block(size, &layout, &rows, (top, bottom));
+            self.paint_area(size, &layout, &rows, rect);
             self.context.pop_clip();
 
-            copies.push(x11canvas::Rect { x: 0, y: top, width, height: bottom - top });
+            present.push(rect);
         }
 
         for overlay in &frame.overlays {
@@ -538,26 +640,24 @@ impl CpuRenderer {
             }
         }
 
-        let painted = repaint[1..=layout.lines].iter().filter(|&&line| line).count();
-        let presented = if full {
-            layout.lines
-        } else {
-            (1..=layout.lines)
-                .filter(|&band| {
-                    let (top, bottom) = layout.band(band);
-                    copies.iter().any(|copy| copy.y < bottom && top < copy.y + copy.height)
-                })
-                .count()
-        };
-        trace!("cpu frame: moved {moved} painted {painted} presented {presented} lines");
+        if log_enabled!(Level::Trace) {
+            let sent: i64 =
+                present.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum();
+            trace!(
+                "cpu frame: moved {moved} painted {painted} cells, copies {}, presented {sent} \
+                 pixels in {} rects",
+                copies.len(),
+                present.len()
+            );
+        }
 
-        for ((shown, band), &overlaid) in self.shown.iter_mut().zip(bands).zip(&overlaid) {
-            *shown = (!overlaid).then_some(band);
+        for ((shown, key), &overlaid) in self.shown.iter_mut().zip(new).zip(&overlaid) {
+            *shown = (!overlaid).then_some(key);
         }
 
         let Some(canvas) = &mut self.canvas else { return };
-        copies.extend(canvas.take_exposed());
-        if let Err(err) = canvas.present(&copies).and_then(|()| canvas.mark_frame()) {
+        present.extend(canvas.take_exposed());
+        if let Err(err) = canvas.present(&present).and_then(|()| canvas.mark_frame()) {
             debug!("Error presenting frame: {err}");
             self.shown.clear();
         }
@@ -579,27 +679,38 @@ impl CpuRenderer {
         }
     }
 
-    /// Paint the cleared pixels `top..bottom` of the grid and padding.
-    fn paint_block(
+    /// Paint a cleared part of the window.
+    fn paint_area(
         &mut self,
         size: &SizeInfo,
         layout: &Layout,
         rows: &[&[RenderableCell]],
-        (top, bottom): (i32, i32),
+        rect: x11canvas::Rect,
     ) {
-        let overlaps = |(start, end): (i32, i32)| start < bottom && top < end;
+        let overlaps =
+            |(start, end): (i32, i32)| start < rect.y + rect.height && rect.y < end;
+        // Cells which can reach into the area: a wide glyph starting two columns before
+        // it, up to the one next to it.
+        let column = |x: i32| (x - layout.left).div_euclid(layout.cell_width);
+        let first = (column(rect.x) - 2).max(0) as usize;
+        let last = (column(rect.x + rect.width - 1) + 3).max(0) as usize;
+        let near = |row: &&[RenderableCell]| {
+            let start = row.partition_point(|cell| cell.point.column.0 < first);
+            let end = row.partition_point(|cell| cell.point.column.0 < last);
+            start..end
+        };
 
         // All backgrounds come first, so they don't cover text reaching in from another line.
         for (line, row) in rows.iter().enumerate() {
             if overlaps(layout.band(line + 1)) {
-                self.paint_backgrounds(size, row);
+                self.paint_backgrounds(size, &row[near(row)]);
             }
         }
 
-        // Lines next to the block keep their pixels, but their text reaches into it.
+        // Lines next to the area keep their pixels, but their text reaches into it.
         for (line, row) in rows.iter().enumerate() {
             if overlaps(layout.text_span(line)) {
-                self.paint_text(size, layout, row);
+                self.paint_text(size, layout, &row[near(row)]);
             }
         }
     }
@@ -630,6 +741,7 @@ impl CpuRenderer {
         self.context.push_clip(0, top, layout.width, bottom - top);
 
         for run in text_runs(row) {
+            let style = run.style.to_vtedraw();
             let cells: Vec<_> = run
                 .cells
                 .iter()
@@ -640,101 +752,28 @@ impl CpuRenderer {
                     columns: cell.columns as i32,
                 })
                 .collect();
-            self.context.draw_cells(&cells, &run.style.to_vtedraw());
+
+            // Unusual glyphs can be of any width, so each is cut off one cell away.
+            for group in cells.chunk_by(|a, b| is_plain(a.chars) && is_plain(b.chars)) {
+                if is_plain(group[0].chars) {
+                    self.context.draw_cells(group, &style);
+                } else {
+                    let cell = &group[0];
+                    let width = (cell.columns + 2) * cell_width;
+                    self.context.push_clip(cell.x - cell_width, top, width, bottom - top);
+                    self.context.draw_cells(group, &style);
+                    self.context.pop_clip();
+                }
+            }
         }
 
         self.context.pop_clip();
     }
 }
 
-/// What each band has to show.
-fn bands(layout: &Layout, rows: &[&[RenderableCell]]) -> Vec<Band> {
-    let empty = Rc::new(Line::default());
-    let lines: Vec<_> = rows.iter().map(|row| Rc::new(Line::new(row))).collect();
-    let line = |line: Option<usize>| {
-        line.and_then(|line| lines.get(line)).unwrap_or(&empty).clone()
-    };
-    // Lines whose text reaches into the one at `i` from above and below.
-    let above = |i: usize| line(i.checked_sub(1).filter(|_| layout.overflow_bottom > 0));
-    let below = |i: usize| line(Some(i + 1).filter(|_| layout.overflow_top > 0));
-
-    let mut bands = Vec::with_capacity(layout.bands());
-    let first = line(Some(0).filter(|_| layout.overflow_top > 0));
-    bands.push(Band { above: empty.clone(), own: empty.clone(), below: first });
-    for i in 0..layout.lines {
-        bands.push(Band { above: above(i), own: line(Some(i)), below: below(i) });
-    }
-    let last = above(layout.lines);
-    bands.push(Band { above: last, own: empty.clone(), below: empty.clone() });
-
-    bands
-}
-
-/// Lines to get by copying the lines `shift` above them (negative: below).
-#[derive(Debug, PartialEq, Eq)]
-struct Scroll {
-    lines: Range<usize>,
-    shift: isize,
-}
-
-/// The copy of one band of lines which saves the most repainting.
-///
-/// `shown` is what the lines show now, `new` what they should show. Lines which
-/// are `overlaid` get repainted no matter what.
-fn find_scroll<T: PartialEq>(
-    shown: &[Option<T>],
-    new: &[T],
-    overlaid: &[bool],
-    movable: impl Fn(&T, isize) -> bool,
-) -> Option<Scroll> {
-    let lines = new.len();
-    let in_place: Vec<bool> =
-        shown.iter().zip(new).map(|(shown, new)| shown.as_ref() == Some(new)).collect();
-    let mut best = None;
-    let mut saved = MIN_LINES_SAVED - 1;
-
-    // Short distances first, so they win ties.
-    for shift in (1..lines as isize).flat_map(|shift| [-shift, shift]) {
-        let distance = shift.unsigned_abs();
-        let targets = if shift > 0 { distance..lines } else { 0..lines - distance };
-
-        // Maximum subarray: every line the copy gets right counts, every line it
-        // breaks costs, and the rest is repainted either way.
-        let (mut start, mut sum) = (targets.start, 0);
-        for line in targets {
-            let source = line.wrapping_add_signed(-shift);
-            let matches = shown[source]
-                .as_ref()
-                .is_some_and(|band| *band == new[line] && movable(band, shift));
-            let weight =
-                if overlaid[line] { 0 } else { i32::from(matches) - i32::from(in_place[line]) };
-
-            if sum <= 0 {
-                (start, sum) = (line, 0);
-            }
-            sum += weight;
-
-            if sum > saved {
-                saved = sum;
-                best = Some(Scroll { lines: start..line + 1, shift });
-            }
-        }
-    }
-
-    best
-}
-
-/// Update what the lines show after a copy.
-fn apply_scroll<T: Clone>(
-    shown: &mut [Option<T>],
-    scroll: &Scroll,
-    movable: impl Fn(&T, isize) -> bool,
-) {
-    let old = shown.to_vec();
-    for line in scroll.lines.clone() {
-        let source = line.wrapping_add_signed(-scroll.shift);
-        shown[line] = old[source].clone().filter(|band| movable(band, scroll.shift));
-    }
+/// Whether a cell's glyph is known to stay within a cell of its own.
+fn is_plain(chars: &[char]) -> bool {
+    matches!(chars, [' '..='~' | '\u{a0}'..='\u{ff}' | '\u{2500}'..='\u{259f}'])
 }
 
 /// Position and size of a rectangle in whole pixels.
@@ -778,18 +817,6 @@ fn style_weight(style: &str) -> i32 {
         ("heavy", 900),
     ];
     weights.iter().find(|(name, _)| style.contains(name)).map_or(0, |&(_, weight)| weight)
-}
-
-/// Ranges of consecutive set lines.
-fn blocks(lines: &[bool]) -> Vec<Range<usize>> {
-    let mut blocks: Vec<Range<usize>> = Vec::new();
-    for (line, _) in lines.iter().enumerate().filter(|(_, set)| **set) {
-        match blocks.last_mut() {
-            Some(block) if block.end == line => block.end += 1,
-            _ => blocks.push(line..line + 1),
-        }
-    }
-    blocks
 }
 
 /// Columns sharing a background color.
@@ -1073,130 +1100,72 @@ mod tests {
         assert_eq!(columns, [0..1, 2..3]);
     }
 
-    #[test]
-    fn lines_form_blocks() {
-        let lines = [false, true, true, false, true];
-        assert_eq!(blocks(&lines), [1..3, 4..5]);
-        assert!(blocks(&[false; 3]).is_empty());
-    }
-
-    /// The copy found, and the lines which still need painting after it. Every
-    /// line is one character, and `overlaid` lists lines with something on top.
-    fn scroll(old: &str, new: &str, overlaid: &[usize]) -> (Option<Scroll>, Vec<usize>) {
-        let mut shown: Vec<_> = old.chars().map(Some).collect();
-        let new: Vec<_> = new.chars().collect();
-        let overlaid: Vec<_> = (0..new.len()).map(|line| overlaid.contains(&line)).collect();
-
-        let found = find_scroll(&shown, &new, &overlaid, |_, _| true);
-        if let Some(found) = &found {
-            apply_scroll(&mut shown, found, |_, _| true);
-        }
-        let paint =
-            (0..new.len()).filter(|&i| overlaid[i] || shown[i] != Some(new[i])).collect();
-
-        (found, paint)
-    }
-
-    fn copy(lines: Range<usize>, shift: isize) -> Option<Scroll> {
-        Some(Scroll { lines, shift })
-    }
-
-    #[test]
-    fn scroll_up_and_down() {
-        assert_eq!(scroll("abcdef", "bcdefg", &[]), (copy(0..5, -1), vec![5]));
-        assert_eq!(scroll("abcdef", "zabcde", &[]), (copy(1..6, 1), vec![0]));
-    }
-
-    #[test]
-    fn scroll_inside_region() {
-        // The first and last line stay, like with status lines.
-        assert_eq!(scroll("Tabcde$", "Tbcdex$", &[]), (copy(1..5, -1), vec![5]));
-        assert_eq!(scroll("Tabcde$", "Txabcd$", &[]), (copy(2..6, 1), vec![1]));
-    }
-
-    #[test]
-    fn several_scrolls_at_once() {
-        // Three scrolls between two frames are one copy.
-        assert_eq!(scroll("abcdefgh", "defghijk", &[]), (copy(0..5, -3), vec![5, 6, 7]));
-    }
-
-    #[test]
-    fn repeated_and_blank_lines() {
-        // Nothing to gain: the lines are right where they are.
-        assert_eq!(scroll("      ", "      ", &[]), (None, vec![]));
-        assert_eq!(scroll("xxxxxx", "xxxxxx", &[]), (None, vec![]));
-        // Text above blank lines only has to move as far as it differs.
-        assert_eq!(scroll("abcd    ", "bcde    ", &[]), (copy(0..3, -1), vec![3]));
-        // Alternating lines scroll by one, not by any larger odd distance.
-        assert_eq!(scroll("ababab", "bababa", &[]), (copy(0..5, -1), vec![5]));
-    }
-
-    #[test]
-    fn nothing_to_gain() {
-        assert_eq!(scroll("abcdef", "uvwxyz", &[]), (None, vec![0, 1, 2, 3, 4, 5]));
-        // Saving a single line isn't worth it.
-        assert_eq!(scroll("abcdef", "bvwxyz", &[]).0, None);
-        assert_eq!(scroll("abc", "abc", &[]), (None, vec![]));
-    }
-
-    #[test]
-    fn one_band_bridges_lines_which_changed() {
-        // Repainting a changed line in the middle beats two copies.
-        assert_eq!(scroll("abcdefgh", "bcdXfghi", &[]), (copy(0..7, -1), vec![3, 7]));
-    }
-
-    #[test]
-    fn overlaid_lines() {
-        // Lines which get something drawn on them are painted in any case.
-        assert_eq!(scroll("abcdef", "bcdefg", &[2]), (copy(0..5, -1), vec![2, 5]));
-
-        // What was under an overlay is unknown and can't be copied.
-        let mut shown = vec![Some('a'), Some('b'), None, Some('d'), Some('e')];
-        let new = ['b', 'c', 'd', 'e', 'f'];
-        let found = find_scroll(&shown, &new, &[false; 5], |_, _| true).unwrap();
-        apply_scroll(&mut shown, &found, |_, _| true);
-        assert_ne!(shown[1], Some('c'));
-    }
-
-    #[test]
-    fn anchored_patterns_only_move_by_whole_periods() {
-        let mut shown = vec![Some('a'), Some('b'), Some('#'), Some('d')];
-        let movable = |line: &char, _| *line != '#';
-        let new = ['b', '#', 'd', 'e'];
-        let found = find_scroll(&shown, &new, &[false; 4], movable).unwrap();
-        apply_scroll(&mut shown, &found, movable);
-        assert_ne!(shown[1], Some('#'));
-    }
-
-    #[test]
-    fn neighbours_are_part_of_a_band_with_overflow() {
-        let layout = Layout {
-            width: 10,
+    fn layout() -> Layout {
+        Layout {
+            width: 40,
             height: 40,
+            left: 3,
             top: 2,
+            cell_width: 10,
             cell_height: 10,
+            columns: 3,
             lines: 3,
             overflow_top: 0,
             overflow_bottom: 0,
-        };
-        let cells = [row("a"), row("b"), row("c")];
-        let rows: Vec<_> = cells.iter().map(Vec::as_slice).collect();
+        }
+    }
 
-        let exact = bands(&layout, &rows);
-        assert!(exact[1].above.glyphs.is_empty() && exact[1].below.glyphs.is_empty());
-        assert_eq!(exact[0], exact[4]);
-
-        let overflowing = Layout { overflow_top: 1, overflow_bottom: 1, ..layout };
-        let both = bands(&overflowing, &rows);
-        assert_eq!(both[2].above, exact[1].own);
-        assert_eq!(both[2].below, exact[3].own);
-        // The padding shows what reaches out of the first and last line.
-        assert_eq!(both[0].below, exact[1].own);
-        assert_eq!(both[4].above, exact[3].own);
-
+    #[test]
+    fn units_cover_the_window() {
+        let layout = layout();
         assert_eq!(layout.band(0), (0, 2));
         assert_eq!(layout.band(3), (22, 32));
         assert_eq!(layout.band(4), (32, 40));
+        assert_eq!(layout.unit(0), (0, 3));
+        assert_eq!(layout.unit(3), (23, 33));
+        assert_eq!(layout.unit(4), (33, 40));
+    }
+
+    #[test]
+    fn keys_depend_on_neighbours_which_reach_in() {
+        let cells = [row("a"), row("b"), row("c")];
+        let rows: Vec<_> = cells.iter().map(Vec::as_slice).collect();
+        let mut changed = cells.clone();
+        changed[0][0].character = 'z';
+        let changed: Vec<_> = changed.iter().map(Vec::as_slice).collect();
+
+        // Bands whose first column differs after changing the first line.
+        let differing = |layout: &Layout| {
+            let mut ids = Ids::default();
+            let (a, b) = (ids.keys(layout, &rows), ids.keys(layout, &changed));
+            let units = layout.units();
+            (0..layout.bands()).filter(|i| a[i * units + 1] != b[i * units + 1]).collect::<Vec<_>>()
+        };
+
+        assert_eq!(differing(&layout()), [1]);
+        let overflowing = Layout { overflow_top: 1, overflow_bottom: 1, ..layout() };
+        assert_eq!(differing(&overflowing), [0, 1, 2]);
+    }
+
+    #[test]
+    fn keys_depend_on_the_cells_next_to_them() {
+        let layout = Layout { columns: 6, lines: 1, ..layout() };
+        let before = row("abcdef");
+        let mut after = row("abcdef");
+        after[3].character = 'z';
+
+        let mut ids = Ids::default();
+        let a = ids.keys(&layout, &[&before]);
+        let b = ids.keys(&layout, &[&after]);
+        let units = layout.units();
+        let differing: Vec<_> = (0..units).filter(|&i| a[units + i] != b[units + i]).collect();
+        assert_eq!(differing, [3, 4, 5]);
+    }
+
+    #[test]
+    fn unusual_glyphs() {
+        assert!(is_plain(&['a']) && is_plain(&['\u{2502}']));
+        assert!(!is_plain(&['\u{6f22}']) && !is_plain(&['e', '\u{301}']));
     }
 
     #[test]
