@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
-#include <numeric>
 
 namespace vtd {
 
@@ -585,6 +584,17 @@ positive_mod(int a, int b)
     return ((a % b) + b) % b;
 }
 
+/* The least common multiple with 8. Not std::lcm: EL8's gcc-toolset-14
+ * (14.2.1) miscompiles it here, at -O2, into a negative number. */
+int
+with_eight(int size)
+{
+    int multiple = size;
+    while (multiple % 8)
+        multiple += size;
+    return multiple;
+}
+
 } // namespace
 
 size_t
@@ -659,7 +669,7 @@ ShapeCache::get(cairo_t *cr, ShapeKey key, int x, int y, int width, int height, 
 {
     /* VTE's fill patterns are anchored at the target's origin, with periods of
      * 4, 8 or the glyph's own size. */
-    int const lx = std::lcm(width, 8), ly = std::lcm(height, 8);
+    int const lx = with_eight(width), ly = with_eight(height);
     key.phase_x = key.phase_y = -1;
     auto patterned = m_patterned.find(key);
     if (patterned != m_patterned.end()) {

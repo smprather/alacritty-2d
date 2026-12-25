@@ -259,14 +259,21 @@ class Tmux:
         Tmux.count += 1
         self.socket = str(work / f"tmux{Tmux.count}.sock")
         conf = work / "tmux.conf"
+        # EL8 has tmux 2.7, which lacks some of this.
+        version = subprocess.run(["tmux", "-V"], capture_output=True, text=True).stdout
+        old = float(re.search(r"\d+\.\d+", version).group()) < 3.1
+        # What runs in each pane; old versions cannot keep that themselves.
+        self.kinds = {}
         conf.write_text(
-            "set -g default-terminal tmux-256color\n"
-            "set -as terminal-features ',xterm-256color:RGB:usstyle:sync:strikethrough:overline'\n"
+            f"set -g default-terminal {'screen' if old else 'tmux'}-256color\n"
+            + ("set -ga terminal-overrides ',xterm-256color:Tc'\n" if old else
+               "set -as terminal-features ',xterm-256color:RGB:usstyle:sync:strikethrough:overline'\n"
+               "set -g window-size latest\n")
+            +
             "set -g history-limit 500\n"
             # Each client has its own status timer, so a clock there would differ.
             "set -g status-interval 0\n"
             "set -g status-right '漢 status'\n"
-            "set -g window-size latest\n"
             "set -g escape-time 0\n"
             "set -g mouse on\n"
         )
@@ -291,9 +298,10 @@ class Tmux:
 
     def panes(self, *fields):
         """One list per pane of the current window: its id, kind, tty and `fields`."""
-        wanted = ["pane_id", "@kind", "pane_tty", *fields]
+        wanted = ["pane_id", "pane_tty", *fields]
         form = "\t".join("#{%s}" % field for field in wanted)
-        return [line.split("\t") for line in self("list-panes", "-F", form).split("\n") if line]
+        rows = [line.split("\t") for line in self("list-panes", "-F", form).split("\n") if line]
+        return [[row[0], self.kinds.get(row[0], ""), *row[1:]] for row in rows]
 
     def pane(self, index, kind=None):
         """The index'th pane, preferably of the given kind."""
@@ -326,7 +334,7 @@ class Tmux:
         args += ["-t", target] if target else []
         pane = self(*args, self.program(kind, seed))
         if pane:
-            self("set-option", "-p", "-t", pane, "@kind", kind)
+            self.kinds[pane] = kind
         return pane
 
     def output(self, index, data):
@@ -906,7 +914,11 @@ class Pair:
         cell = [int(n) for n in re.findall(r"Cell size: (\d+) x (\d+)", log)[-1]]
         pad = [int(n) for n in re.findall(r"Padding: (\d+) x (\d+)", log)[-1]]
         fields = ["pane_left", "pane_top", "pane_width", "pane_height", "window_width", "window_height"]
-        panes = [list(map(int, pane[3:])) for pane in self.tmux.panes(*fields)]
+        rows = self.tmux.panes(*fields)
+        # tmux 2.7 has no position for the panes which a zoomed one hides.
+        if not all(value for row in rows for value in row[3:]):
+            return
+        panes = [list(map(int, row[3:])) for row in rows]
         if self.tmux("display-message", "-p", "#{status-position}") == "top":
             panes = [[left, top + 1, *rest] for left, top, *rest in panes]
         if axis == "x":
