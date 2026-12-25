@@ -390,6 +390,7 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
         KeyCode kc = keys[i % 2];
         XEvent ev;
         XImage *before = NULL;
+        Time first_ts = 0;
         XSync(dpy, False);
         while (XPending(dpy))
             XNextEvent(dpy, &ev);
@@ -417,6 +418,10 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
             if (ev.type != ev_base + XDamageNotify || !relevant((XDamageNotifyEvent *)&ev, region))
                 continue;
             t = now_ns();
+            /* The pixel check takes milliseconds, and the events of the same paint wait meanwhile:
+             * time the later ones by the server's clock, from the sample's. */
+            if (verify && t_damage >= 0)
+                t = t_damage + (int64_t)(((XDamageNotifyEvent *)&ev)->timestamp - first_ts) * 1000000LL;
             if (t_damage < 0 && verify) {
                 XImage *now = grab(dpy, w, region);
                 int changed = images_differ(before, now);
@@ -430,6 +435,7 @@ static int mode_latency(Display *dpy, Window w, long samples, long interval_ms, 
             }
             if (t_damage < 0) {
                 t_damage = t_paint = t;
+                first_ts = ((XDamageNotifyEvent *)&ev)->timestamp;
                 paints = 1;
                 if (collect_until < t + 20000000LL)
                     collect_until = t + 20000000LL;

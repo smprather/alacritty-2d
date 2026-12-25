@@ -165,6 +165,14 @@ class SummaryTest(unittest.TestCase):
         head = text[text.index("### Many panes"):text.index("### Border drag")]
         self.assertIn("| tmux-border-drag: Border drag lag, median (ms) | **100** | 300 |", head)
 
+    def test_workloads_are_listed_in_the_presets_order(self):
+        records = [rec("a", {"term_cpu_s": 1.0}, workload=w)
+                   for w in ("bulk-ascii", "tmux-border-drag", "shell-echo", "tmux-5pane-type")]
+        text = bakeoff.render_summary(records, ["a"], {"preset": "bakeoff"})
+        table = text[text.index("### Terminal CPU"):]
+        found = [ln.split()[1] for ln in table.splitlines() if ln.startswith(("| tmux", "| shell", "| bulk"))]
+        self.assertEqual(found, ["tmux-5pane-type", "tmux-border-drag", "shell-echo", "bulk-ascii"])
+
     def test_busy(self):
         quiet = {"busy": 0.02, "loadavg": [0.2, 0.2, 0.2], "cpus": 2}
         self.assertFalse(bakeoff.is_busy(quiet))

@@ -281,7 +281,15 @@ def _headline(data, display, rtt, builds, kinds, multi):
              "|---|" + "---:|" * len(builds)] + lines + [""])
 
 
+def _order(record):
+    """Records come in file-name order: put them in the preset's, the many-pane workloads first."""
+    key, names = record["key"], runner.BAKEOFF_WORKLOADS
+    workload = key["workload"]
+    return (key["display_kind"], names.index(workload) if workload in names else len(names), workload)
+
+
 def render_summary(records, builds, meta):
+    records = sorted(records, key=_order)
     kinds = {}
     for r in records:
         if r.get("terminal"):
