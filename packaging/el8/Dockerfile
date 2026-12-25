@@ -26,6 +26,7 @@ RUN dnf install -y dnf-plugins-core \
         make pkgconf-pkg-config git file findutils tar gzip xz ncurses \
         cairo-devel pango-devel glib2-devel harfbuzz-devel \
         fontconfig-devel freetype-devel libxcb-devel libX11-devel \
+        libXcursor libXi \
         libxkbcommon-devel libxkbcommon-x11-devel \
     && { dnf install -y epel-release && dnf install -y scdoc \
         || echo "no scdoc: the tarball will carry the man page sources"; } \
