@@ -432,6 +432,7 @@ impl Display {
         // Cell metrics are needed before there is anything to draw into.
         let (fonts, (cell_width, cell_height)) = match gl_context {
             Some(gl_context) => {
+                font.warn_unused_by_gl();
                 let glyph_cache = GlyphCache::new(Rasterizer::new()?, &font)?;
                 let cell_size = compute_cell_size(config, &glyph_cache.font_metrics());
                 (FontSetup::Gl(gl_context, Box::new(glyph_cache)), cell_size)

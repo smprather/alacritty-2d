@@ -1,6 +1,8 @@
 use std::fmt;
+use std::sync::Once;
 
 use crossfont::Size as FontSize;
+use log::warn;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -42,6 +44,12 @@ pub struct Font {
 
     /// Whether to use the built-in font for box drawing characters.
     pub builtin_box_drawing: bool,
+
+    /// Antialiasing of the CPU renderer.
+    pub antialiasing: Antialiasing,
+
+    /// Hinting of the CPU renderer.
+    pub hinting: Hinting,
 }
 
 impl Font {
@@ -53,6 +61,19 @@ impl Font {
     #[inline]
     pub fn size(&self) -> FontSize {
         self.size.0
+    }
+
+    /// Say once that OpenGL ignores settings which only the CPU renderer has.
+    pub fn warn_unused_by_gl(&self) {
+        static WARNED: Once = Once::new();
+        if self.antialiasing != Antialiasing::Default || self.hinting != Hinting::Default {
+            WARNED.call_once(|| {
+                warn!(
+                    "font.antialiasing and font.hinting need debug.renderer = \"cpu\"; OpenGL \
+                     ignores them"
+                )
+            });
+        }
     }
 
     /// Get normal font description.
@@ -80,6 +101,8 @@ impl Default for Font {
     fn default() -> Font {
         Self {
             builtin_box_drawing: true,
+            antialiasing: Default::default(),
+            hinting: Default::default(),
             glyph_offset: Default::default(),
             use_thin_strokes: Default::default(),
             bold_italic: Default::default(),
@@ -90,6 +113,29 @@ impl Default for Font {
             size: Default::default(),
         }
     }
+}
+
+/// How the edges of glyphs are drawn.
+#[derive(ConfigDeserialize, Serialize, Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum Antialiasing {
+    /// As fontconfig says.
+    #[default]
+    Default,
+    None,
+    Grayscale,
+    Subpixel,
+}
+
+/// How far outlines are fitted to the pixel grid.
+#[derive(ConfigDeserialize, Serialize, Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum Hinting {
+    /// As fontconfig says.
+    #[default]
+    Default,
+    None,
+    Slight,
+    Medium,
+    Full,
 }
 
 /// Description of the normal font.
@@ -170,5 +216,42 @@ impl Serialize for Size {
         S: Serializer,
     {
         serializer.serialize_f32(self.0.as_pt())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antialiasing_and_hinting() {
+        let font: Font = toml::from_str("").unwrap();
+        assert_eq!(font.antialiasing, Antialiasing::Default);
+        assert_eq!(font.hinting, Hinting::Default);
+
+        for (name, value) in [
+            ("default", Antialiasing::Default),
+            ("none", Antialiasing::None),
+            ("grayscale", Antialiasing::Grayscale),
+            ("subpixel", Antialiasing::Subpixel),
+        ] {
+            let font: Font = toml::from_str(&format!("antialiasing = '{name}'")).unwrap();
+            assert_eq!(font.antialiasing, value);
+        }
+        for (name, value) in [
+            ("default", Hinting::Default),
+            ("none", Hinting::None),
+            ("slight", Hinting::Slight),
+            ("medium", Hinting::Medium),
+            ("full", Hinting::Full),
+        ] {
+            let font: Font = toml::from_str(&format!("hinting = '{name}'")).unwrap();
+            assert_eq!(font.hinting, value);
+        }
+
+        // A bad value leaves the default, like other options.
+        let font: Font = toml::from_str("antialiasing = 'gray'\nsize = 9").unwrap();
+        assert_eq!(font.antialiasing, Antialiasing::Default);
+        assert_eq!(font.size(), FontSize::new(9.));
     }
 }

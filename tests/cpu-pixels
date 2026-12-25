@@ -131,6 +131,7 @@ class Side:
             f"dynamic_padding = {str(options['dynamic']).lower()}\n"
             f"[font]\nsize = {options['font']}\n"
             "normal = { family = 'DejaVu Sans Mono' }\n"
+            f"antialiasing = '{options.get('antialiasing', 'default')}'\n"
             "[scrolling]\nhistory = 300\n"
             "[cursor]\nstyle = { blinking = 'Never' }\n"
             "[debug]\nrenderer = 'cpu'\n"
@@ -1189,6 +1190,7 @@ def save(out, options, ops, result):
 @click.option("--binary", type=click.Path(path_type=Path), default=ROOT / "target/debug/alacritty", show_default=True)
 @click.option("--seeds", default="0:5", show_default=True, help="first:end, or a comma-separated list")
 @click.option("--steps", default=60, show_default=True, help="operations per seed")
+@click.option("--antialiasing", type=click.Choice(["default", "none", "grayscale", "subpixel"]), default="default")
 @click.option("--opacity", type=float, help="below 1 uses an ARGB window")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("/tmp/cpu-pixels"), show_default=True)
 @click.option("--shrink-time", default=240, show_default=True, help="seconds spent minimising a failure; 0: none")
@@ -1196,7 +1198,7 @@ def save(out, options, ops, result):
 @click.option("--mode", type=click.Choice(["raw", "panes", "tmux", "mix"]), default="mix", show_default=True)
 @click.option("--nxagent", is_flag=True, help="run both terminals on nxagent, which has no XInput 2")
 @click.option("--without", multiple=True, help="operation kinds to leave out")
-def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, nxagent, without):
+def main(binary, seeds, steps, antialiasing, opacity, out, shrink_time, replay, mode, nxagent, without):
     """Compare incremental with full repaints under random terminal activity."""
     if not shutil.which("Xvfb"):
         raise click.ClickException("Xvfb is needed")
@@ -1225,6 +1227,7 @@ def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, nxagent,
         options = make_options(seed, opacity)
         # The user lives in tmux, so most of the mix imitates or runs it.
         options["nxagent"] = nxagent
+        options["antialiasing"] = antialiasing
         options["mode"] = mode if mode != "mix" else ["panes", "tmux", "raw", "panes", "tmux"][seed % 5]
         ops = make_ops(options["mode"], rng, steps, without)
         stats = {}
