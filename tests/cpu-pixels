@@ -1012,15 +1012,35 @@ class Pair:
                 return now
             time.sleep(interval)
 
-    def refresh(self):
-        """Have tmux send each terminal its whole screen again.
+    def renderer_at_fault(self):
+        """Whether the subject's pixels change when it repaints what it has.
 
-        Its two clients can get different bytes, and now and then end up showing
-        different things around wide characters. That heals here. Stale pixels
-        don't: the renderer leaves cells alone which get what they already had.
+        tmux's two clients can get different bytes, and now and then end up with
+        different text around wide characters. So a difference is only the
+        renderer's if a full repaint of the subject, forced by changing the
+        background and back, alters its window.
         """
-        for client in self.tmux("list-clients", "-F", "#{client_name}").split():
-            self.tmux("refresh-client", "-t", client)
+        subject = self.sides[0]
+        before = self.settled(subject)
+        ttys = self.tmux("list-clients", "-F", "#{client_pid} #{client_tty}").splitlines()
+        for pid, tty in map(str.split, ttys):
+            parent = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]
+            if int(parent) == subject.term.pid:
+                for sequence in (b"\x1b]11;#203040\x07", b"\x1b]111\x07"):
+                    Path(tty).write_bytes(sequence)
+                    after = self.settled(subject)
+                return not np.array_equal(before, after)
+        raise Dead("the subject's tmux client is gone")
+
+    def settled(self, side):
+        last = None
+        for _ in range(100):
+            time.sleep(0.1)
+            now = side.shot()
+            if last is not None and np.array_equal(now, last):
+                break
+            last = now
+        return now
 
     def check(self):
         for side in self.sides:
@@ -1045,11 +1065,11 @@ def run(binary, options, ops, work, stats=None):
         for step, op in enumerate(ops):
             pair.apply(op)
             images = pair.compare()
-            if images and pair.tmux:
-                pair.refresh()
-                images = pair.compare()
-                if not images and stats is not None:
-                    stats["healed"] = stats.get("healed", 0) + 1
+            if images and pair.tmux and not pair.renderer_at_fault():
+                # The two terminals now differ for good, so stop here.
+                if stats is not None:
+                    stats["diverged"] = step
+                return None
             pair.check()
             if images:
                 return step, images
@@ -1153,7 +1173,7 @@ def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, without)
             click.echo(
                 f"seed {seed} {options['mode']}: {steps} steps identical ({took:.0f}s, "
                 f"{stats.get('copied', 0)}/{stats.get('frames', 0)} frames scrolled by copy)"
-                + (f"; {stats['healed']} tmux client differences" if stats.get("healed") else "")
+                + (f"; tmux's clients diverged at step {stats['diverged']}" if "diverged" in stats else "")
             )
             continue
         if result[1] == "the tmux session is gone":
