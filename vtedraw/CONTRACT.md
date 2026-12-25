@@ -46,6 +46,10 @@ run time when the CPU renderer is selected. X11 first; RHEL 8 port later.
         /// the same pixels. Don't draw on or read the target in between.
         pub fn begin_batch(&mut self);
         pub fn end_batch(&mut self);
+        /// Draw into a second, kept surface, then copy only rectangles of it to
+        /// the target: clips which cut glyphs would change their pixels.
+        pub fn begin_offscreen(&mut self, width: i32, height: i32) -> bool;
+        pub fn end_offscreen(&mut self, rects: &[(i32, i32, i32, i32)]);
         /// false: draw everything as VTE does, for comparison.
         pub fn set_caching(&mut self, caching: bool);
     }
