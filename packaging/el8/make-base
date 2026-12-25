@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Make an AlmaLinux 8 base image from AlmaLinux's signed packages, for where
+# Docker Hub cannot be reached but repo.almalinux.org can. See README.md.
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+usage: packaging/el8/make-base [options]   (as root)
+  --tag NAME   image to create (almalinux-repo:8.10)
+  --ca FILE    extra CA certificate for a network which intercepts TLS
+  --dnf CMD    the host's dnf (dnf)
+HTTPS_PROXY is used when set.
+USAGE
+}
+
+tag=almalinux-repo:8.10
+ca=
+dnf=dnf
+while [ $# -gt 0 ]; do
+    case $1 in
+    --tag) tag=$2; shift 2 ;;
+    --ca) ca=$(realpath "$2"); shift 2 ;;
+    --dnf) dnf=$2; shift 2 ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+    esac
+done
+[ "$(id -u)" = 0 ] || { echo "make-base has to run as root" >&2; exit 1; }
+
+repo=https://repo.almalinux.org/almalinux
+# AlmaLinux OS 8's signing key, as published on almalinux.org.
+fingerprint=BC5EDDCADF502C077F1582882AE81E8ACED7258B
+packages=(almalinux-release bash coreutils-single dnf glibc-minimal-langpack
+    rootfiles vim-minimal ca-certificates tar gzip findutils sed grep)
+options=(--releasever=8.10 --setopt=install_weak_deps=0 --setopt=tsflags=nodocs
+    --setopt=module_platform_id=platform:el8)
+
+work=$(mktemp -d)
+first=alacritty-el8-first-stage:$$
+cleanup() {
+    rm -rf -- "${work:?}"
+    docker image rm "$first" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+curl -fsSL ${ca:+--cacert "$ca"} -o "$work/KEY" "$repo/RPM-GPG-KEY-AlmaLinux-8"
+# The file may carry older keys as well; rpm only needs one which signed.
+gpg --homedir "$work" --with-colons --show-keys "$work/KEY" |
+    grep -q "^fpr:.*:$fingerprint:" ||
+    { echo "the key from $repo is not AlmaLinux 8's" >&2; exit 1; }
+
+{
+    printf '[main]\ngpgcheck=1\nreposdir=/nonexistent\ncachedir=%s\n' "$work/cache"
+    [ -n "$ca" ] && printf 'sslcacert=%s\n' "$ca"
+    [ -n "${HTTPS_PROXY:-}" ] && printf 'proxy=%s\n' "$HTTPS_PROXY"
+    for name in BaseOS AppStream; do
+        printf '[%s]\nname=%s\nbaseurl=%s/8.10/%s/x86_64/os/\ngpgkey=file://%s\n' \
+            "$name" "$name" "$repo" "$name" "$work/KEY"
+    done
+} >"$work/dnf.conf"
+
+# First with the host's dnf. Its rpm database need not be one EL8 can read.
+"$dnf" -y -c "$work/dnf.conf" --installroot="$work/root" "${options[@]}" \
+    install "${packages[@]}"
+rm -rf -- "${work:?}/root/var/cache/dnf"
+tar -C "$work/root" --numeric-owner -c . | docker import - "$first" >/dev/null
+
+# Then again with EL8's own dnf inside that, which also checks the signatures.
+second='set -e
+if [ -f /ca.crt ]; then
+    cp /ca.crt /etc/pki/ca-trust/source/anchors/extra.crt
+    update-ca-trust
+fi
+# The repository files name a mirror list; use repo.almalinux.org itself.
+direct() { sed -i -E "s/^mirrorlist=/#mirrorlist=/; s/^# *baseurl=/baseurl=/" "$@"; }
+direct /etc/yum.repos.d/almalinux*.repo
+dnf "$@" 1>&2
+direct /new/etc/yum.repos.d/almalinux*.repo
+rm -rf /new/var/cache/dnf
+tar -C /new --numeric-owner -c .'
+run=(--rm --network host)
+[ -n "$ca" ] && run+=(-v "$ca:/ca.crt:ro")
+[ -n "${HTTPS_PROXY:-}" ] && run+=(-e HTTPS_PROXY -e "https_proxy=$HTTPS_PROXY")
+docker run "${run[@]}" "$first" bash -c "$second" bash \
+    -y --installroot=/new "${options[@]}" install "${packages[@]}" >"$work/base.tar"
+docker import --change 'CMD ["/bin/bash"]' "$work/base.tar" "$tag" >/dev/null
+echo "made $tag"
