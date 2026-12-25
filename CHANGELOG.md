@@ -20,6 +20,8 @@ Notable changes to the `alacritty_terminal` crate are documented in its
 - macOS window menu and associated key bindings
 - Lua configuration files (`alacritty.lua`), behind the default `lua` feature
 - `cpu` value for `debug.renderer`, a software renderer for X11 which doesn't use OpenGL
+- `font.antialiasing` and `font.hinting` options for the CPU renderer; use `antialiasing = "none"`
+  for slow VNC links, and avoid `"subpixel"` over remote desktops
 
 ### Fixed
 

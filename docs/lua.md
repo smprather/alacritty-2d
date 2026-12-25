@@ -29,7 +29,8 @@ for i = 1, 9 do
 end
 
 return {
-    font = { size = size },
+    -- "none" for slow VNC links; avoid "subpixel" over remote desktops.
+    font = { size = size, antialiasing = "default" },
     window = { padding = { x = math.floor(size / 3), y = 2 } },
     colors = scheme("#1d1f21", "#c5c8c6", "#f0c674"),
     keyboard = { bindings = bindings },
