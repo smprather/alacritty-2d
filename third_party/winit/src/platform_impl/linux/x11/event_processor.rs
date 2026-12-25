@@ -1092,6 +1092,12 @@ impl EventProcessor {
             return;
         }
 
+        // Devices without scroll valuators, like those of Xvnc and XTEST, report the wheel as real
+        // button clicks. The press is the scroll step already.
+        if state == ElementState::Released && matches!(event.detail, 4..=7) {
+            return;
+        }
+
         let event = button_event(device_id, event.detail as u32, state);
 
         let event = Event::WindowEvent { window_id, event };
