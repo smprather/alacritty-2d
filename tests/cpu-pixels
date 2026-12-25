@@ -1,0 +1,1223 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["rich-click", "python-xlib", "pillow", "numpy"]
+# ///
+"""Fuzz the CPU renderer's incremental repaint against full repaints.
+
+Two Alacritty instances run on two private Xvfb displays and get the same
+bytes, keys, pointer and window events. One of them repaints everything on every
+frame (ALACRITTY_CPU_FULL_REPAINT=1). Their windows must stay pixel-identical.
+
+Modes: "raw" is random escape sequences, "panes" imitates what tmux sends for
+side by side and stacked panes, and "tmux" attaches both terminals to one real
+tmux session on a private server, with 5 to 7 panes running nvim, less and
+programs which keep printing while layouts change and borders are dragged.
+"""
+
+import os
+import re
+import sys
+
+
+def feeder(path):
+    """Run inside the terminal: write what the harness sends, then wait for DSR."""
+    import socket
+    import struct
+    import tty
+
+    tty.setraw(0)
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(path)
+    stream = sock.makefile("rb")
+    while header := stream.read(4):
+        data = stream.read(struct.unpack("<I", header)[0]) + b"\x1b[6n"
+        while data:
+            data = data[os.write(1, data) :]
+        reply = b""
+        while not re.search(rb"\x1b\[\d+;\d+R", reply):
+            reply += os.read(0, 4096)
+        sock.sendall(b"k")
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--feeder"]:
+    feeder(sys.argv[2])
+    sys.exit()
+
+import json
+import random
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+import rich_click as click
+from PIL import Image
+from Xlib import X, XK, display
+from Xlib.error import XError
+from Xlib.ext import xtest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCREEN = (1600, 1000)
+
+
+class Dead(Exception):
+    """A terminal or its feeder stopped answering."""
+
+
+class Side:
+    """One X server with one Alacritty on it."""
+
+    def __init__(self, binary, full, options, work, command=None):
+        self.command = command
+        self.conn = None
+        name = "reference" if full else "subject"
+        self.work = work / (name + "-control" if full and (work / name).exists() else name)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.procs = []
+        self.log = self.work / "alacritty.log"
+        self.d = None
+        self.cover = None
+        try:
+            self._start(binary, full, options)
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, binary, full, options):
+        read, write = os.pipe()
+        # A runaway server must die alone, not take the machine's memory with it.
+        limit = ["prlimit", f"--as={3 << 30}"] if shutil.which("prlimit") else []
+        xvfb = subprocess.Popen(
+            [*limit, "Xvfb", "-displayfd", str(write), "-screen", "0", "%dx%dx24" % SCREEN]
+            + ["-dpi", "96", "-nolisten", "tcp", "-noreset"],
+            pass_fds=[write],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.procs.append(xvfb)
+        self.xvfb = xvfb
+        os.close(write)
+        with os.fdopen(read) as pipe:
+            self.name = ":" + pipe.readline().strip()
+        self.d = display.Display(self.name)
+        self.root = self.d.screen().root
+        self.dummy = self.root.create_window(SCREEN[0] - 2, SCREEN[1] - 2, 1, 1, 0, X.CopyFromParent)
+        self.dummy.map()
+
+        server, command = None, self.command
+        if command is None:
+            sock_path = str(self.work / "feed.sock")
+            Path(sock_path).unlink(missing_ok=True)
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(sock_path)
+            server.listen(1)
+            server.settimeout(20)
+            command = [sys.executable, str(Path(__file__).resolve()), "--feeder", sock_path]
+
+        config = self.work / "alacritty.toml"
+        config.write_text(
+            "[general]\nlive_config_reload = false\nipc_socket = false\n"
+            f"[window]\nopacity = {options['opacity']}\n"
+            f"padding = {{ x = {options['pad'][0]}, y = {options['pad'][1]} }}\n"
+            f"dynamic_padding = {str(options['dynamic']).lower()}\n"
+            f"[font]\nsize = {options['font']}\n"
+            "normal = { family = 'DejaVu Sans Mono' }\n"
+            "[scrolling]\nhistory = 300\n"
+            "[cursor]\nstyle = { blinking = 'Never' }\n"
+            "[debug]\nrenderer = 'cpu'\n"
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ALACRITTY", "WAYLAND", "XDG_", "TMUX"))}
+        if self.command:
+            env["TERM"] = "xterm-256color"
+        env.setdefault("RUST_BACKTRACE", "1")
+        env.update(DISPLAY=self.name, HOME=str(self.work), WINIT_X11_SCALE_FACTOR="1", LANG="C.UTF-8")
+        if full:
+            env["ALACRITTY_CPU_FULL_REPAINT"] = "1"
+        with self.log.open("wb") as log:
+            term = subprocess.Popen(
+                [binary, "-vvv", "--config-file", str(config), "-e", *command],
+                env=env,
+                stdout=log,
+                stderr=log,
+            )
+        self.procs.append(term)
+        self.term = term
+        if server:
+            try:
+                self.conn, _ = server.accept()
+            except TimeoutError:
+                raise Dead(f"no feeder; see {self.log}") from None
+            finally:
+                server.close()
+            self.conn.settimeout(20)
+        self.window = self._find_window()
+
+    def _find_window(self):
+        for _ in range(500):
+            for window in self.root.query_tree().children:
+                cls = window.get_wm_class()
+                if cls and "Alacritty" in cls and window.get_attributes().map_state == X.IsViewable:
+                    return window
+            time.sleep(0.02)
+        raise Dead("no window")
+
+    def send(self, data):
+        self.conn.sendall(struct.pack("<I", len(data)) + data)
+
+    def wait(self):
+        try:
+            if self.conn.recv(1) != b"k":
+                raise Dead(f"feeder closed; see {self.log}")
+        except (TimeoutError, ConnectionError):
+            raise Dead(f"feeder timed out; see {self.log}") from None
+
+    def shot(self):
+        g = self.window.get_geometry()
+        width = min(g.width, SCREEN[0] - g.x)
+        height = min(g.height, SCREEN[1] - g.y)
+        image = self.window.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
+        pixels = np.frombuffer(image.data, np.uint8).reshape(height, width, 4)
+        return pixels if image.depth == 32 else pixels[:, :, :3]
+
+    def key(self, *names):
+        codes = [self.d.keysym_to_keycode(XK.string_to_keysym(name)) for name in names]
+        for code in codes:
+            xtest.fake_input(self.d, X.KeyPress, code)
+        for code in reversed(codes):
+            xtest.fake_input(self.d, X.KeyRelease, code)
+
+    def move(self, x, y):
+        xtest.fake_input(self.d, X.MotionNotify, x=x, y=y)
+
+    def button(self, press, number=1):
+        xtest.fake_input(self.d, X.ButtonPress if press else X.ButtonRelease, number)
+
+    def focus(self, on):
+        target = self.window if on else self.dummy
+        target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+
+    def close(self):
+        if self.d is not None:
+            try:
+                self.d.close()
+            except Exception:
+                pass
+        for proc in reversed(self.procs):
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+class Tmux:
+    """A private tmux server with one session, whose panes we write into."""
+
+    count = 0
+
+    def __init__(self, work):
+        work.mkdir(parents=True, exist_ok=True)
+        # A new name each time: a server which was just killed may still be there.
+        Tmux.count += 1
+        self.socket = str(work / f"tmux{Tmux.count}.sock")
+        conf = work / "tmux.conf"
+        conf.write_text(
+            "set -g default-terminal tmux-256color\n"
+            "set -as terminal-features ',xterm-256color:RGB:usstyle:sync:strikethrough:overline'\n"
+            "set -g history-limit 500\n"
+            # Each client has its own status timer, so a clock there would differ.
+            "set -g status-interval 0\n"
+            "set -g status-right '漢 status'\n"
+            "set -g window-size latest\n"
+            "set -g escape-time 0\n"
+            "set -g mouse on\n"
+        )
+        self.base = ["tmux", "-S", self.socket, "-f", str(conf)]
+        self.work = work
+        # While this file exists the programs which print by themselves wait.
+        self.quiet = work / "quiet"
+        self.quiet.touch()
+        self.layouts = []
+        self("new-session", "-d", "-s", "t", "-x", "80", "-y", "24", "sleep infinity")
+        self.attach = [*self.base, "-u", "attach", "-t", "t"]
+
+    def __call__(self, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TMUX")}
+        env["LANG"] = "C.UTF-8"
+        # Commands may fail, like killing the last pane or splitting a tiny one.
+        try:
+            done = subprocess.run([*self.base, *args], capture_output=True, text=True, env=env, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise Dead(f"tmux did not answer {args}") from None
+        return done.stdout.strip()
+
+    def panes(self, *fields):
+        """One list per pane of the current window: its id, kind, tty and `fields`."""
+        wanted = ["pane_id", "@kind", "pane_tty", *fields]
+        form = "\t".join("#{%s}" % field for field in wanted)
+        return [line.split("\t") for line in self("list-panes", "-F", form).split("\n") if line]
+
+    def pane(self, index, kind=None):
+        """The index'th pane, preferably of the given kind."""
+        panes = self.panes()
+        if not panes:
+            raise Dead("the tmux session is gone")
+        chosen = [pane for pane in panes if pane[1] == kind] or panes
+        return chosen[index % len(chosen)]
+
+    def program(self, kind, seed):
+        """The command line of a pane's program."""
+        rng = random.Random(f"program {seed}")
+        if kind == "nvim":
+            source = self.work / f"source{seed}.py"
+            source.write_text("".join(source_line(rng, i) for i in range(300)))
+            return shlex.join(
+                ["nvim", "-u", "NONE", "-i", "NONE", "-n", "--cmd", "set termguicolors"]
+                + ["-c", "syntax on", "-c", "set number cursorline mouse=a", str(source)]
+            )
+        if kind == "less":
+            log = self.work / f"log{seed}.txt"
+            log.write_text("".join(log_line(rng, i) for i in range(500)))
+            return "LESSHISTFILE=- " + shlex.join(["less", "-R", str(log)])
+        if kind == "scratch":
+            return "sleep infinity"
+        return shlex.join([sys.executable, str(Path(__file__).resolve()), "--producer", kind, str(seed), str(self.quiet)])
+
+    def split(self, how, kind, seed, target=None):
+        args = ["split-window", how, "-P", "-F", "#{pane_id}"]
+        args += ["-t", target] if target else []
+        pane = self(*args, self.program(kind, seed))
+        if pane:
+            self("set-option", "-p", "-t", pane, "@kind", kind)
+        return pane
+
+    def output(self, index, data):
+        """Make `data` the output of the index'th pane, preferably an idle one."""
+        tty = self.pane(index, "scratch")[2]
+        fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            view = memoryview(data.encode())
+            deadline = time.monotonic() + 10
+            while view and time.monotonic() < deadline:
+                try:
+                    view = view[os.write(fd, view) :]
+                except BlockingIOError:
+                    time.sleep(0.005)
+        finally:
+            os.close(fd)
+
+    def close(self):
+        try:
+            self("kill-server")
+        except Dead:
+            pass
+
+
+# --- operations -----------------------------------------------------------
+
+WORDS = ["foo", "bar", "Quux_", "lorem", "|||", "gjpqy", "WMW@#", "->", "=>", "0123456789", "fi", "ffl"]
+SPECIAL = [
+    "漢字かな交じり文",
+    "한글",
+    "ＡＢＣ！",
+    "e\u0301a\u0308\u0302o\u0323\u0302",
+    "Z\u0351\u036b\u0343\u036a\u0302\u036b\u033d\u034f\u0334\u0319\u0324\u031e\u0349",
+    "A\u030a\u0301\u030d\u030e O\u0302\u0300\u0309 \u1ea4\u1ec6\u1ed6",
+    "g\u0330\u0329\u0353\u0348\u0320",
+    "😀🎉🚀",
+    "👍🏽👨\u200d👩\u200d👧 ✔\ufe0f ☂",
+    "─│┌┐└┘├┤┬┴┼╭╮╯╰╱╲╳",
+    "═║╔╗╚╝╠╣╦╩╬┃━┏┓",
+    "█▀▄▌▐░▒▓▖▗▘▙▚▛▜▝▞▟",
+    "∫∮⎛⎜⎝⎞⎟⎠⌠⌡│",
+    "༼ຼ༽ ꧅ ﷽ ᚠ ཧྐྵྨླྺྼྻྂ",
+    "ÅÉÎÕÜ ŊǺǞȪ ḸḨ",
+    "⣿⡇⠿ ◢◣◤◥ \ue0b0\ue0b2",
+    "https://example.com/a_b?q=1",
+    "file:///tmp/x.txt",
+]
+
+
+def sgr(rng):
+    params = []
+    for _ in range(rng.choice([0, 1, 1, 2, 3, 5])):
+        params.append(
+            rng.choice(
+                [
+                    "0",
+                    "1",
+                    "2",
+                    "3",
+                    "3",
+                    "4",
+                    "4:2",
+                    "4:3",
+                    "4:4",
+                    "4:5",
+                    "7",
+                    "8",
+                    "9",
+                    "22",
+                    "23",
+                    "24",
+                    str(rng.randrange(30, 38)),
+                    str(rng.randrange(90, 98)),
+                    str(rng.randrange(40, 48)),
+                    str(rng.randrange(100, 108)),
+                    f"38;5;{rng.randrange(256)}",
+                    f"48;5;{rng.randrange(256)}",
+                    "38;2;%d;%d;%d" % tuple(rng.randrange(256) for _ in range(3)),
+                    "48;2;%d;%d;%d" % tuple(rng.randrange(256) for _ in range(3)),
+                    "58;2;%d;%d;%d" % tuple(rng.randrange(256) for _ in range(3)),
+                    "59",
+                    "39",
+                    "49",
+                ]
+            )
+        )
+    return "\x1b[%sm" % ";".join(params or ["0"])
+
+
+def text(rng, pieces=6):
+    out = []
+    for _ in range(rng.randrange(1, pieces + 1)):
+        if rng.random() < 0.6:
+            out.append(sgr(rng))
+        out.append(rng.choice(SPECIAL) if rng.random() < 0.5 else rng.choice(WORDS))
+        if rng.random() < 0.4:
+            out.append(" " * rng.randrange(1, 4))
+        if rng.random() < 0.05:
+            out.append("\t")
+    return "".join(out)
+
+
+def cup(rng):
+    return "\x1b[%d;%dH" % (rng.randrange(1, 30), rng.randrange(1, 90))
+
+
+def write_op(rng):
+    """Terminal output; one or a few sequences."""
+    kind = rng.choices(
+        ["at", "stream", "line", "move", "cursor", "erase", "edit", "region", "bulk", "alt", "sync", "mode"],
+        [30, 14, 8, 8, 7, 8, 9, 7, 4, 2, 4, 3],
+    )[0]
+    n = rng.randrange(1, 5)
+    if kind == "at":
+        return cup(rng) + text(rng)
+    if kind == "stream":
+        return "".join(text(rng) + rng.choice(["\r\n", "", " "]) for _ in range(rng.randrange(1, 5)))
+    if kind == "line":
+        # One changed line between lines which stay, the interesting case for overflow.
+        return cup(rng) + rng.choice(["\x1b[2K", "\x1b[K", ""]) + rng.choice([text(rng, 3), " " * 20, ""])
+    if kind == "move":
+        return rng.choice(
+            [cup(rng), f"\x1b[{n}A", f"\x1b[{n}B", f"\x1b[{n}C", f"\x1b[{n}D", "\r", "\n", "\b", "\x1b7", "\x1b8"]
+        )
+    if kind == "cursor":
+        return rng.choice(
+            [f"\x1b[{rng.randrange(7)} q", "\x1b[?25l", "\x1b[?25h", cup(rng), "\x1b]12;#ff0080\x07", "\x1b]112\x07"]
+        ) + rng.choice(["", cup(rng), "漢\b\b", "A\u030a\b"])
+    if kind == "erase":
+        return cup(rng) + sgr(rng) + rng.choice(["\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[K", "\x1b[1K", "\x1b[2K", f"\x1b[{n}X"])
+    if kind == "edit":
+        return cup(rng) + sgr(rng) + rng.choice(
+            [f"\x1b[{n}L", f"\x1b[{n}M", f"\x1b[{n}@", f"\x1b[{n}P", "\x1b[4h" + text(rng, 2) + "\x1b[4l", f"x\x1b[{n}b"]
+        )
+    if kind == "region":
+        top = rng.randrange(1, 15)
+        bottom = top + rng.randrange(1, 15)
+        inner = rng.choice(
+            [
+                f"\x1b[{bottom};1H" + ("\n" + text(rng, 3)) * n,
+                f"\x1b[{top};1H" + ("\x1bM" + text(rng, 3) + "\r") * n,
+                f"\x1b[{n}S",
+                f"\x1b[{n}T",
+                f"\x1b[{top};1H\x1b[{n}L",
+                "\x1bD" * n,
+            ]
+        )
+        return f"\x1b[{top};{bottom}r" + inner + rng.choice(["\x1b[r", "\x1b[r", ""])
+    if kind == "bulk":
+        lines = rng.choice([1, 2, 3, 10, 40, 400])
+        return sgr(rng) + "".join((text(rng, 2) if rng.random() < 0.5 else "") + "\r\n" for _ in range(lines))
+    if kind == "alt":
+        return rng.choice(["\x1b[?1049h", "\x1b[?1049l"]) + text(rng)
+    if kind == "sync":
+        body = "".join(write_op(rng) for _ in range(rng.randrange(1, 4)))
+        return "\x1b[?2026h" + body + rng.choice(["\x1b[?2026l"] * 4 + [""])
+    return rng.choice(
+        [
+            "\x1b[?5h",
+            "\x1b[?5l",
+            "\x1b[?7l",
+            "\x1b[?7h",
+            "\x1b[?6h",
+            "\x1b[?6l",
+            "\x1b[r",
+            "\x1b#8",
+            "\x1b[2J\x1b[H",
+            "\x1b]11;#203040\x07",
+            "\x1b]111\x07",
+            "\x1b]4;1;#00ff88\x07",
+            "\x1b]104\x07",
+            "\x1b]10;#c0c000\x07",
+            "\x1b]110\x07",
+            "\x1b]8;;http://x.test/\x07link text 漢\x1b]8;;\x07",
+            "\x1b[3J",
+        ]
+    )
+
+
+def make_op(rng):
+    kind = rng.choices(
+        ["write", "scroll", "select", "hover", "resize", "font", "focus", "cover", "vi", "search"],
+        [72, 5, 5, 3, 3, 2, 3, 3, 2, 1],
+    )[0]
+    point = lambda: (rng.randrange(0, 700), rng.randrange(0, 450))
+    if kind == "write":
+        return ["write", "".join(write_op(rng) for _ in range(rng.choice([1, 1, 1, 2, 4])))]
+    if kind == "scroll":
+        return ["scroll", rng.choice(["Prior", "Prior", "Next", "Home", "End", "wheelup", "wheeldown"])]
+    if kind == "select":
+        return ["select", point(), point(), rng.choice(["drag", "drag", "double", "block", "clear"])]
+    if kind == "hover":
+        return ["hover", point(), rng.choice([True, False])]
+    if kind == "resize":
+        return ["resize", rng.choice([rng.randrange(1, 60), rng.randrange(200, 900), 700]), rng.choice([rng.randrange(1, 60), rng.randrange(200, 700), 450])]
+    if kind == "font":
+        return ["font", rng.choice(["equal", "equal", "minus", "minus", "0"])]
+    if kind == "focus":
+        return ["focus", rng.choice([True, False])]
+    if kind == "cover":
+        return ["cover", point(), (rng.randrange(20, 500), rng.randrange(20, 300)), write_op(rng)]
+    if kind == "vi":
+        return ["vi", [rng.choice("hjklwbeHML0$v") for _ in range(rng.randrange(0, 8))], rng.random() < 0.7]
+    return ["search", rng.choice(["foo", "a", "漢", "|"]), rng.random() < 0.8]
+
+
+# Tokens with their width in cells.
+CELLS = [(c, 1) for c in "abcXYZ_|/\\@# 0123gjpqy"] + [(c, 2) for c in "漢字語한ＡＢ😀🎉"]
+CELLS += [(c, 1) for c in ["e\u0301", "a\u0308\u0302", "o\u0323", "A\u030a\u0301", "Z\u0351\u036b\u0324\u031e"]]
+CELLS += [(c, 1) for c in "─│┼█▄▀░▒╱╲\ue0b0⣿∫⎛༼﷽ÅẪ"]
+
+
+class Panes:
+    """What tmux sends for panes: without left and right margins, a scroll in a
+    pane which doesn't span the window rewrites the cells of its column band."""
+
+    def __init__(self, rng):
+        self.rng = rng
+        self.layout()
+
+    def layout(self):
+        rng = self.rng
+        columns, lines = rng.choice([78, 60, 40]), rng.choice([23, 18, 12])
+        self.status = lines + 1
+        self.columns = columns
+        split = rng.randrange(8, columns - 8)
+        below = rng.randrange(4, lines - 3)
+        right = columns - split - 1
+        # [left, top, width, height, lines]
+        self.panes = [
+            [1, 1, split, lines, []],
+            [split + 2, 1, right, below, []],
+            [split + 2, below + 2, right, lines - below - 1, []],
+        ]
+        for pane in self.panes:
+            pane[4] = [self.line(pane[2]) for _ in range(pane[3])]
+        self.below = below
+        self.split = split
+
+    def line(self, width):
+        """Text of exactly `width` cells, sometimes starting or ending wide or italic."""
+        rng = self.rng
+        if rng.random() < 0.12:
+            return " " * width
+        out, used = [], 0
+        length = rng.randrange(width + 1)
+        if rng.random() < 0.3:
+            length = width
+        style = ""
+        while used < length:
+            if rng.random() < 0.15:
+                style = sgr(rng)
+                out.append(style)
+            token, cells = rng.choice(CELLS)
+            if used + cells <= width:
+                out.append(token)
+                used += cells
+        return "".join(out) + "\x1b[0m" + " " * (width - used)
+
+    def row(self, pane, index):
+        left, top, _, _, lines = pane
+        return f"\x1b[{top + index};{left}H\x1b[0m{lines[index]}"
+
+    def border(self):
+        color = self.rng.choice(["\x1b[0m", "\x1b[32m"])
+        out = [f"\x1b[{y};{self.split + 1}H{color}│" for y in range(1, self.status)]
+        out.append(f"\x1b[{self.below + 1};{self.split + 1}H├" + "─" * (self.columns - self.split - 1))
+        return "".join(out) + "\x1b[0m"
+
+    def statusline(self):
+        clock = "%02d:%02d" % (self.rng.randrange(24), self.rng.randrange(60))
+        return f"\x1b7\x1b[{self.status};1H\x1b[30;42m[0] 0:bash*  漢 {clock}\x1b[K\x1b[0m\x1b8"
+
+    def draw(self):
+        return "\x1b[0m\x1b[2J" + "".join(
+            self.row(pane, i) for pane in self.panes for i in range(pane[3])
+        ) + self.border() + self.statusline()
+
+    def step(self):
+        rng = self.rng
+        kind = rng.choices(["scroll", "change", "status", "border", "zoom", "layout", "cursor"], [50, 20, 12, 4, 3, 3, 8])[0]
+        pane = rng.choice(self.panes)
+        left, top, width, height, lines = pane
+        if kind == "scroll":
+            out = []
+            for _ in range(rng.choice([1, 1, 2, 4])):
+                count = rng.choice([1, 1, 2, 3, height])
+                down = rng.random() < 0.25
+                for _ in range(min(count, height)):
+                    if down:
+                        lines.insert(0, self.line(width))
+                        lines.pop()
+                    else:
+                        lines.append(self.line(width))
+                        lines.pop(0)
+                rows = "".join(self.row(pane, i) for i in range(height))
+                out.append(rng.choice(["", "\x1b[?25l"]) + rows)
+                if rng.random() < 0.3:
+                    pane = rng.choice(self.panes)
+                    left, top, width, height, lines = pane
+            return "".join(out) + f"\x1b[{top + height - 1};{left + rng.randrange(width)}H\x1b[?25h"
+        if kind == "change":
+            index = rng.randrange(height)
+            lines[index] = self.line(width)
+            column = rng.randrange(width)
+            token, _ = rng.choice(CELLS)
+            return self.row(pane, index) + f"\x1b[{top + index};{left + column}H{sgr(rng)}{token}\x1b[0m"
+        if kind == "status":
+            return self.statusline()
+        if kind == "border":
+            return self.border()
+        if kind == "zoom":
+            full = [1, 1, self.columns, self.status - 1, [self.line(self.columns) for _ in range(self.status - 1)]]
+            zoomed = "".join(self.row(full, i) for i in range(full[3]))
+            return "\x1b[2J" + zoomed + self.statusline() + rng.choice(["", self.draw()])
+        if kind == "layout":
+            self.layout()
+            return self.draw()
+        return f"\x1b[{top + rng.randrange(height)};{left + rng.randrange(width)}H\x1b[{rng.randrange(7)} q"
+
+
+LOG_WORDS = ["GET", "/api/v1/items", "漢字ファイル", "한글", "e\u0301t\u0308a\u0302", "Z\u0351\u036b\u0324", "😀🎉", "─┼─", "timeout", "gjpqy"]
+
+
+def log_line(rng, number):
+    level, color = rng.choice([("INFO", 32), ("WARN", 33), ("ERROR", 31), ("DEBUG", 90)])
+    words = " ".join(rng.choice(LOG_WORDS) for _ in range(rng.randrange(1, 14)))
+    style = rng.choice(["", "", "\x1b[3m", "\x1b[1m", "\x1b[4:3m\x1b[58;2;255;80;80m", "\x1b[9m", "\x1b[7m"])
+    return f"\x1b[90m{number:05d}\x1b[0m \x1b[1;{color}m{level:5}\x1b[0m {style}{words}\x1b[0m\n"
+
+
+def source_line(rng, number):
+    words = " ".join(rng.choice(LOG_WORDS) for _ in range(rng.randrange(1, 8)))
+    return rng.choice(
+        [f"def f{number}(x, y={number}):\n", f'    return "{words}"  # {words}\n', f"    # {words}\n", "\n", f"class C{number}(object):\n"]
+    )
+
+
+def producer(kind, seed, quiet):
+    """A pane program which prints in bursts until told to be quiet."""
+    rng = random.Random(f"producer {seed}")
+    number = 0
+    while True:
+        if os.path.exists(quiet):
+            time.sleep(0.01)
+            continue
+        number += 1
+        if kind == "log":
+            out = "\n" + log_line(rng, number)[:-1]
+        elif kind == "cjk":
+            out = "\r\n" + Panes(rng).line(rng.choice([8, 20, 45, 90]))
+        else:
+            # A program which redraws parts of its screen, like top or a progress bar.
+            row, percent = rng.randrange(1, 12), number % 101
+            out = f"\x1b[{row};1H\x1b[K\x1b[36m{'█' * (percent // 4)}▌\x1b[0m {percent}% 漢 \x1b[3mitalic fjord\x1b[0m"
+            if not number % 40:
+                out = "\x1b[2J" + out
+        os.write(1, out.encode())
+        time.sleep(rng.choice([0.002, 0.01, 0.03, 0.08]))
+
+
+def make_ops(mode, rng, steps, without):
+    ops = []
+    panes = Panes(rng)
+    if mode == "panes":
+        ops.append(["write", "\x1b[?1049h" + panes.draw()])
+    if mode == "tmux":
+        extra = rng.choice(["log", "cjk", "scratch"]), rng.choice(["nvim", "progress"])
+        kinds = ["nvim", "less", "log", "cjk", "progress", *extra[: rng.randrange(3)]]
+        rng.shuffle(kinds)
+        ops.append(["setup", kinds + ["scratch"] * (len(kinds) < 6), rng.randrange(1 << 30)])
+    while len(ops) < steps:
+        if mode == "raw":
+            op = make_op(rng)
+        elif mode == "panes":
+            if rng.random() < 0.85:
+                op = ["write", "".join(panes.step() for _ in range(rng.choice([1, 1, 2, 3])))]
+            else:
+                op = make_op(rng)
+                if op[0] == "write":
+                    op = ["write", panes.statusline()]
+        else:
+            # Several things happen while the programs keep printing.
+            op = ["burst", [make_tmux_op(rng) for _ in range(rng.choice([1, 2, 2, 3, 5]))]]
+        if op[0] not in without:
+            ops.append(op)
+    return ops
+
+
+PRESETS = ["even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled"]
+
+
+def make_tmux_op(rng):
+    kind = rng.choices(
+        ["pane", "nvim", "less", "layout", "custom", "drag", "mouse", "resize-pane", "copy", "tmux", "count", "ui", "wait"],
+        [10, 10, 8, 12, 7, 14, 7, 9, 9, 6, 3, 7, 6],
+    )[0]
+    index = rng.randrange(8)
+    if kind == "pane":
+        return ["pane", index, "".join(write_op(rng) for _ in range(rng.choice([1, 2, 4])))]
+    if kind == "nvim":
+        keys = [["C-d"], ["C-u"], ["C-e"], ["C-y"], ["G"], ["g", "g"], ["o", "漢字 é text", "Escape"], ["d", "d"], ["u"], ["z", "z"]]
+        keys += [[":vsplit", "Enter"], [":split", "Enter"], [":only", "Enter"], ["C-w", "w"], ["5", "j"], ["$"], ["0"], ["V", "3", "j"]]
+        return ["keys", "nvim", index, rng.choice(keys)]
+    if kind == "less":
+        keys = [["j"], ["k"], ["Space"], ["b"], ["d"], ["G"], ["g"], ["/漢", "Enter"], ["n"], ["Right"], ["Left"], ["5", "j"]]
+        return ["keys", "less", index, rng.choice(keys)]
+    if kind == "layout":
+        return ["tmux", "select-layout", rng.choice(PRESETS)] if rng.random() < 0.8 else ["tmux", "next-layout"]
+    if kind == "custom":
+        return ["custom", rng.choice(["save", "load", "load"]), index]
+    if kind == "drag":
+        return ["drag", index, rng.choice(["x", "y"]), rng.choice([-1, 1]) * rng.randrange(1, 25), rng.randrange(2, 7)]
+    if kind == "mouse":
+        point = lambda: (rng.randrange(0, 700), rng.randrange(0, 420))
+        return ["mouse", rng.choice(["select", "wheelup", "wheelup", "wheeldown", "click"]), point(), point()]
+    if kind == "resize-pane":
+        if rng.random() < 0.25:
+            return ["tmux", "resize-pane", "-Z"]
+        flag = rng.choice(["-L", "-R", "-U", "-D", "-x", "-y"])
+        return ["resize-pane", index, flag, str(rng.randrange(1, 40))]
+    if kind == "copy":
+        command = rng.choice(
+            ["scroll-up", "scroll-up", "scroll-down", "halfpage-up", "halfpage-down", "page-up", "history-top",
+             "cursor-up", "cursor-left", "begin-selection", "select-line", "scroll-middle", "cancel", "cancel"]
+        )
+        return ["copy", command, rng.choice([1, 1, 2, 5]), index]
+    if kind == "tmux":
+        return ["tmux", *rng.choice(
+            [["select-pane", "-L"], ["select-pane", "-R"], ["select-pane", "-U"], ["select-pane", "-D"], ["swap-pane", "-U"],
+             ["swap-pane", "-D"], ["rotate-window"], ["set", "-g", "status-left", "漢字 "], ["set", "-g", "status-left", "[t] "],
+             ["set", "-g", "status-position", "top"], ["set", "-g", "status-position", "bottom"],
+             ["set", "-g", "pane-border-status", "top"], ["set", "-g", "pane-border-status", "off"]]
+        )]
+    if kind == "count":
+        return ["count", rng.choice(["split", "kill"]), index, rng.choice(["-h", "-v"]), rng.choice(["log", "cjk", "scratch"])]
+    if kind == "wait":
+        return ["wait", rng.choice([0.05, 0.15, 0.3])]
+    while True:
+        op = make_op(rng)
+        if op[0] in ("resize", "font", "focus", "cover"):
+            if op[0] == "cover":
+                op[3] = ""
+            elif op[0] == "resize":
+                # Room for all the panes, mostly.
+                op[1:] = [rng.choice([700, 900, 1200, 300]), rng.choice([450, 600, 800, 200])]
+            return op
+
+
+def make_options(seed, opacity=None):
+    rng = random.Random(f"options {seed}")
+    return {
+        "opacity": opacity if opacity is not None else 1.0,
+        "pad": rng.choice([(0, 0), (2, 2), (5, 7), (11, 13)]),
+        "dynamic": rng.random() < 0.3,
+        "font": rng.choice([12, 12, 12, 7, 9.5, 14, 20]),
+    }
+
+
+# --- running --------------------------------------------------------------
+
+
+class Pair:
+    def __init__(self, binary, options, work):
+        self.sides = []
+        self.tmux = None
+        try:
+            command = None
+            if options.get("mode") == "tmux":
+                self.tmux = Tmux(work)
+                command = self.tmux.attach
+            # A control run has two references: a difference then isn't the renderer's.
+            for full in (os.environ.get("CPU_PIXELS_CONTROL") == "1", True):
+                self.sides.append(Side(binary, full, options, work, command))
+            self.apply(["resize", 700, 450])
+            self.apply(["focus", True])
+        except BaseException:
+            self.close()
+            raise
+
+    def each(self, fn):
+        for side in self.sides:
+            fn(side)
+        for side in self.sides:
+            side.d.sync()
+
+    def write(self, data):
+        if self.tmux:
+            if data:
+                self.tmux.output(0, data)
+            return
+        for side in self.sides:
+            side.send(data.encode())
+        for side in self.sides:
+            side.wait()
+
+    def pause(self):
+        time.sleep(0.05)
+
+    def setup(self, kinds, seed):
+        tmux = self.tmux
+        first = tmux.panes()[0][0]
+        for i, kind in enumerate(kinds):
+            # Split the largest pane, alternating directions, to get a mix.
+            largest = max(tmux.panes("pane_width", "pane_height"), key=lambda p: int(p[3]) * int(p[4]) if p[0] != first else 0)
+            tmux.split("-h" if i % 2 == 0 else "-v", kind, seed + i, largest[0] if i else None)
+        tmux("kill-pane", "-t", first)
+        tmux("select-layout", "tiled")
+
+    def act(self, op):
+        """One of the things which happen during a burst of output."""
+        kind, *args = op
+        tmux = self.tmux
+        subject = self.sides[0]
+        if kind == "keys":
+            program, index, keys = args
+            pane = tmux.pane(index, program)
+            if pane[1] == program:
+                # In copy mode, keys are commands of tmux, and some open a
+                # prompt which holds up everything until it is answered.
+                if tmux("display-message", "-p", "-t", pane[0], "#{pane_in_mode}") == "1":
+                    tmux("send-keys", "-t", pane[0], "-X", "cancel")
+                if program == "nvim":
+                    tmux("send-keys", "-t", pane[0], "Escape")
+                for key in keys:
+                    tmux("send-keys", "-t", pane[0], key)
+        elif kind == "custom":
+            how, index = args
+            if how == "save" or not tmux.layouts:
+                tmux.layouts.append(tmux("display-message", "-p", "#{window_layout}"))
+            else:
+                tmux("select-layout", tmux.layouts[index % len(tmux.layouts)])
+        elif kind == "resize-pane":
+            index, flag, amount = args
+            tmux("resize-pane", "-t", tmux.pane(index)[0], flag, amount)
+        elif kind == "copy":
+            command, count, index = args
+            pane = tmux.pane(index)[0]
+            if command != "cancel":
+                tmux("copy-mode", "-t", pane)
+            for _ in range(count):
+                tmux("send-keys", "-t", pane, "-X", command)
+        elif kind == "count":
+            how, index, direction, program = args
+            count = len(tmux.panes())
+            if how == "kill" and count > 5:
+                tmux("kill-pane", "-t", tmux.pane(index)[0])
+            elif how == "split" and count < 7:
+                tmux.split(direction, program, index, tmux.pane(index)[0])
+        elif kind == "drag":
+            self.drag_border(*args)
+        elif kind == "mouse":
+            # Both show the same session, so the mouse only has to act on one.
+            how, start, end = args
+            subject.move(*start)
+            if how.startswith("wheel"):
+                for _ in range(3):
+                    subject.button(True, 4 if how == "wheelup" else 5)
+                    subject.button(False, 4 if how == "wheelup" else 5)
+            else:
+                subject.button(True)
+                if how == "select":
+                    subject.d.sync()
+                    time.sleep(0.03)
+                    subject.move(*end)
+                subject.button(False)
+            subject.d.sync()
+        elif kind == "wait":
+            time.sleep(args[0])
+        else:
+            self.apply(op, settle=False)
+
+    def drag_border(self, index, axis, distance, steps):
+        """Drag the right or lower border of a pane with the mouse."""
+        subject = self.sides[0]
+        log = subject.log.read_text(errors="replace")
+        cell = [int(n) for n in re.findall(r"Cell size: (\d+) x (\d+)", log)[-1]]
+        pad = [int(n) for n in re.findall(r"Padding: (\d+) x (\d+)", log)[-1]]
+        fields = ["pane_left", "pane_top", "pane_width", "pane_height", "window_width", "window_height"]
+        panes = [list(map(int, pane[3:])) for pane in self.tmux.panes(*fields)]
+        if self.tmux("display-message", "-p", "#{status-position}") == "top":
+            panes = [[left, top + 1, *rest] for left, top, *rest in panes]
+        if axis == "x":
+            borders = [(l + w, t + h // 2) for l, t, w, h, ww, _ in panes if l + w < ww]
+        else:
+            borders = [(l + w // 2, t + h) for l, t, w, h, _, wh in panes if t + h < wh]
+        if not borders:
+            return
+        column, row = borders[index % len(borders)]
+        x = pad[0] + column * cell[0] + cell[0] // 2
+        y = pad[1] + row * cell[1] + cell[1] // 2
+        subject.move(x, y)
+        subject.button(True)
+        for step in range(1, steps + 1):
+            move = distance * step // steps
+            to = (x + move * cell[0], y) if axis == "x" else (x, y + move * cell[1])
+            subject.move(max(to[0], 1), max(to[1], 1))
+            subject.d.sync()
+            time.sleep(0.04)
+        subject.button(False)
+        subject.d.sync()
+
+    def apply(self, op, settle=True):
+        kind, *args = op
+        if kind == "write":
+            self.write(args[0])
+        elif kind == "tmux":
+            self.tmux(*args)
+        elif kind == "pane":
+            self.tmux.output(*args)
+        elif kind == "setup":
+            self.setup(*args)
+        elif kind == "burst":
+            self.tmux.quiet.unlink(missing_ok=True)
+            for inner in args[0]:
+                self.act(inner)
+                time.sleep(0.02)
+            self.tmux.quiet.touch()
+        elif kind == "scroll":
+            name = args[0]
+            if name.startswith("wheel"):
+                number = 4 if name == "wheelup" else 5
+                self.each(lambda s: (s.move(50, 50), s.button(True, number), s.button(False, number)))
+            else:
+                self.each(lambda s: s.key("Shift_L", name))
+        elif kind == "select":
+            start, end, how = args
+            # Far enough from the last click not to count as a double click.
+            time.sleep(0.45)
+            if how == "clear":
+                self.each(lambda s: (s.move(*start), s.button(True), s.button(False)))
+            elif how == "double":
+                self.each(lambda s: (s.move(*start), *[s.button(p) for p in (True, False, True, False)]))
+            else:
+                if how == "block":
+                    self.each(lambda s: xtest.fake_input(s.d, X.KeyPress, s.d.keysym_to_keycode(XK.XK_Control_L)))
+                self.each(lambda s: (s.move(*start), s.button(True)))
+                self.pause()
+                self.each(lambda s: s.move(*end))
+                self.pause()
+                self.each(lambda s: s.button(False))
+                if how == "block":
+                    self.each(lambda s: xtest.fake_input(s.d, X.KeyRelease, s.d.keysym_to_keycode(XK.XK_Control_L)))
+        elif kind == "hover":
+            point, shift = args
+            code = lambda s: s.d.keysym_to_keycode(XK.XK_Shift_L)
+            if shift:
+                self.each(lambda s: xtest.fake_input(s.d, X.KeyPress, code(s)))
+            self.each(lambda s: s.move(*point))
+            self.pause()
+            if shift:
+                self.each(lambda s: xtest.fake_input(s.d, X.KeyRelease, code(s)))
+        elif kind == "resize":
+            self.each(lambda s: s.window.configure(x=0, y=0, width=args[0], height=args[1]))
+            self.pause()
+        elif kind == "font":
+            self.each(lambda s: s.key("Control_L", args[0]))
+        elif kind == "focus":
+            self.each(lambda s: s.focus(args[0]))
+        elif kind == "cover":
+            (x, y), (w, h), data = args
+
+            def cover(side):
+                side.cover = side.root.create_window(
+                    x, y, w, h, 0, X.CopyFromParent, override_redirect=1, background_pixel=0xFF00FF
+                )
+                side.cover.map()
+
+            self.each(cover)
+            self.pause()
+            self.write(data)
+            self.pause()
+            self.each(lambda s: s.cover.destroy())
+        elif kind == "vi":
+            keys, leave = args
+            self.each(lambda s: s.key("Control_L", "Shift_L", "space"))
+            for key in keys:
+                names = {"0": ["0"], "$": ["Shift_L", "4"]}.get(key, ["Shift_L", key.lower()] if key.isupper() else [key])
+                self.each(lambda s: s.key(*names))
+            if leave:
+                self.pause()
+                self.each(lambda s: s.key("Control_L", "Shift_L", "space"))
+        elif kind == "search":
+            needle, leave = args
+            self.each(lambda s: s.key("Control_L", "Shift_L", "f"))
+            for char in needle:
+                if char.isascii() and char.isalnum():
+                    self.each(lambda s: s.key(char))
+            self.pause()
+            if leave:
+                self.each(lambda s: s.key("Escape"))
+        else:
+            raise ValueError(kind)
+        # Input events are handled after the X server delivers them; give them a
+        # moment, then make sure the pty side is idle too.
+        if kind != "write":
+            self.pause()
+        if settle:
+            self.write("")
+
+    def compare(self, patience=3.0):
+        """Wait until both windows settle. Returns None, or the differing images."""
+        deadline = time.monotonic() + patience
+        last, stable = None, 0
+        # tmux draws on its own time, so there is nothing to wait for but quiet.
+        needed, interval = (5, 0.03) if self.tmux else (2, 0.02)
+        time.sleep(0.04)
+        while True:
+            now = [side.shot() for side in self.sides]
+            same = last is not None and all(np.array_equal(a, b) for a, b in zip(now, last))
+            stable = stable + 1 if same else 0
+            last = now
+            if stable >= needed and np.array_equal(*now):
+                return None
+            if time.monotonic() > deadline and stable >= 2 or time.monotonic() > deadline + 3:
+                return now
+            time.sleep(interval)
+
+    def renderer_at_fault(self):
+        """Whether the subject's pixels change when it repaints what it has.
+
+        tmux's two clients can get different bytes, and now and then end up with
+        different text around wide characters. So a difference is only the
+        renderer's if a full repaint of the subject, forced by changing the
+        background and back, alters its window.
+        """
+        subject = self.sides[0]
+        before = self.settled(subject)
+        ttys = self.tmux("list-clients", "-F", "#{client_pid} #{client_tty}").splitlines()
+        for pid, tty in map(str.split, ttys):
+            parent = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]
+            if int(parent) == subject.term.pid:
+                for sequence in (b"\x1b]11;#203040\x07", b"\x1b]111\x07"):
+                    Path(tty).write_bytes(sequence)
+                    after = self.settled(subject)
+                return not np.array_equal(before, after)
+        raise Dead("the subject's tmux client is gone")
+
+    def settled(self, side):
+        last = None
+        for _ in range(100):
+            time.sleep(0.1)
+            now = side.shot()
+            if last is not None and np.array_equal(now, last):
+                break
+            last = now
+        return now
+
+    def check(self):
+        for side in self.sides:
+            if side.term.poll() is not None:
+                raise Dead(f"alacritty exited with {side.term.returncode}; see {side.log}")
+            if "panicked" in side.log.read_text(errors="replace"):
+                raise Dead(f"panic; see {side.log}")
+
+    def close(self):
+        for side in self.sides:
+            side.close()
+        if self.tmux:
+            self.tmux.close()
+
+
+def panic_in(work):
+    for log in work.glob("*/alacritty.log"):
+        lines = log.read_text(errors="replace").splitlines()
+        for i, line in enumerate(lines):
+            if "panicked" in line:
+                return f"; {log.parent.name} {line} {lines[i + 1]}"
+    return ""
+
+
+def run(binary, options, ops, work, stats=None):
+    """Returns None, or (step, images) of the first difference or failure."""
+    step = -1
+    pair = None
+    try:
+        pair = Pair(binary, options, work)
+        for step, op in enumerate(ops):
+            pair.apply(op)
+            images = pair.compare()
+            if images and pair.tmux and not pair.renderer_at_fault():
+                # The two terminals now differ for good, so stop here.
+                if stats is not None:
+                    stats["diverged"] = step
+                return None
+            pair.check()
+            if images:
+                return step, images
+        if stats is not None:
+            log = pair.sides[0].log.read_text(errors="replace")
+            frames = [int(n) for n in re.findall(r"cpu frame: moved (\d+)", log)]
+            stats["frames"] = stats.get("frames", 0) + len(frames)
+            stats["copied"] = stats.get("copied", 0) + sum(n > 0 for n in frames)
+        return None
+    except Dead as err:
+        return step, str(err) + panic_in(work)
+    except (XError, ConnectionError) as err:
+        if pair and pair.tmux and not pair.tmux("list-sessions"):
+            return step, "the tmux session is gone"
+        # A window which is gone: the terminal usually died.
+        return step, f"{type(err).__name__}; logs in {work}" + panic_in(work)
+    finally:
+        if pair:
+            pair.close()
+
+
+def shrink(binary, options, ops, work, budget):
+    """Delta debugging: drop chunks of operations while it still fails."""
+    deadline = time.monotonic() + budget
+    chunk = max(len(ops) // 2, 1)
+    while time.monotonic() < deadline:
+        start = 0
+        while start < len(ops) and time.monotonic() < deadline:
+            trial = ops[:start] + ops[start + chunk :]
+            result = trial and run(binary, options, trial, work)
+            if result:
+                ops = trial[: result[0] + 1]
+            else:
+                start += chunk
+        if chunk == 1:
+            break
+        chunk //= 2
+    return ops
+
+
+def save(out, options, ops, result):
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "case.json").write_text(json.dumps({"options": options, "ops": ops}, ensure_ascii=False, indent=1))
+    step, images = result
+    if isinstance(images, str):
+        return images
+    for name, image in zip(("subject", "reference"), images):
+        Image.fromarray(image[:, :, 2::-1]).save(out / f"{name}.png")
+    a, b = images
+    if a.shape != b.shape:
+        return f"sizes differ: {a.shape} {b.shape}"
+    wrong = (a != b).any(axis=2)
+    diff = (b[:, :, 2::-1] // 3).copy()
+    diff[wrong] = (255, 0, 255)
+    Image.fromarray(diff).save(out / "diff.png")
+    ys, xs = np.nonzero(wrong)
+    if not len(ys):
+        return "difference was transient"
+    return f"{wrong.sum()} pixels differ in x {xs.min()}..{xs.max()}, y {ys.min()}..{ys.max()}"
+
+
+@click.command()
+@click.option("--binary", type=click.Path(path_type=Path), default=ROOT / "target/debug/alacritty", show_default=True)
+@click.option("--seeds", default="0:5", show_default=True, help="first:end, or a comma-separated list")
+@click.option("--steps", default=60, show_default=True, help="operations per seed")
+@click.option("--opacity", type=float, help="below 1 uses an ARGB window")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("/tmp/cpu-pixels"), show_default=True)
+@click.option("--shrink-time", default=240, show_default=True, help="seconds spent minimising a failure; 0: none")
+@click.option("--replay", type=click.Path(path_type=Path, exists=True), help="run a saved case.json")
+@click.option("--mode", type=click.Choice(["raw", "panes", "tmux", "mix"]), default="mix", show_default=True)
+@click.option("--without", multiple=True, help="operation kinds to leave out")
+def main(binary, seeds, steps, opacity, out, shrink_time, replay, mode, without):
+    """Compare incremental with full repaints under random terminal activity."""
+    if not shutil.which("Xvfb"):
+        raise click.ClickException("Xvfb is needed")
+    binary = str(binary.resolve())
+    work = Path(tempfile.mkdtemp(prefix="cpx-"))
+    if replay:
+        case = json.loads(replay.read_text())
+        result = run(binary, case["options"], case["ops"], work)
+        if result:
+            click.echo(f"step {result[0]}: {save(out / 'replay', case['options'], case['ops'], result)}")
+            click.echo(f"logs in {work}")
+        else:
+            click.echo("identical")
+            shutil.rmtree(work, ignore_errors=True)
+        sys.exit(bool(result))
+
+    if ":" in seeds:
+        first, end = map(int, seeds.split(":"))
+        seeds = range(first, end)
+    else:
+        seeds = [int(seed) for seed in seeds.split(",")]
+
+    failures = 0
+    for seed in seeds:
+        rng = random.Random(seed)
+        options = make_options(seed, opacity)
+        # The user lives in tmux, so most of the mix imitates or runs it.
+        options["mode"] = mode if mode != "mix" else ["panes", "tmux", "raw", "panes", "tmux"][seed % 5]
+        ops = make_ops(options["mode"], rng, steps, without)
+        stats = {}
+        began = time.monotonic()
+        result = run(binary, options, ops, work, stats)
+        took = time.monotonic() - began
+        if not result:
+            click.echo(
+                f"seed {seed} {options['mode']}: {steps} steps identical ({took:.0f}s, "
+                f"{stats.get('copied', 0)}/{stats.get('frames', 0)} frames scrolled by copy)"
+                + (f"; tmux's clients diverged at step {stats['diverged']}" if "diverged" in stats else "")
+            )
+            continue
+        if result[1] == "the tmux session is gone":
+            # tmux 3.4 segfaults on some of this, or just quits; not the renderer.
+            click.echo(f"seed {seed} {options['mode']}: tmux itself died at step {result[0]}, not counted")
+            continue
+        failures += 1
+        step = result[0]
+        where = out / f"seed{seed}"
+        ops = ops[: step + 1]
+        click.echo(f"seed {seed} {options['mode']} FAILED at step {step} {ops[step][0] if ops else ''}: {save(where, options, ops, result)}")
+        if shrink_time:
+            ops = shrink(binary, options, ops, work, shrink_time)
+            small = run(binary, options, ops, work)
+            if small:
+                detail = save(where / "min", options, ops, small)
+                click.echo(f"  minimised to {len(ops)} ops: {detail}; {where}/min")
+            else:
+                click.echo("  minimised case is flaky")
+    if not failures:
+        shutil.rmtree(work, ignore_errors=True)
+    else:
+        click.echo(f"logs in {work}")
+    sys.exit(bool(failures))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--producer"]:
+        producer(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+    main()
