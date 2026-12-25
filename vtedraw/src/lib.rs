@@ -200,6 +200,8 @@ pub fn vte_version() -> &'static str {
 /// A drawing context. Neither `Send` nor `Sync`.
 pub struct Context {
     raw: NonNull<ffi::VtdContext>,
+    /// The target, for the group calls which the C interface doesn't have.
+    target: *mut cairo_t,
     /// Reused between calls to avoid an allocation per run.
     cells: Vec<ffi::VtdCell>,
     _not_send: PhantomData<*mut ()>,
@@ -209,7 +211,8 @@ impl Context {
     pub fn new() -> Option<Self> {
         // SAFETY: no preconditions.
         let raw = NonNull::new(unsafe { ffi::vtd_context_new() })?;
-        Some(Self { raw, cells: Vec::new(), _not_send: PhantomData })
+        let target = std::ptr::null_mut();
+        Some(Self { raw, target, cells: Vec::new(), _not_send: PhantomData })
     }
 
     /// Load the faces. On `false` the previous font stays.
@@ -245,6 +248,7 @@ impl Context {
     /// `cr` must be null or a valid Cairo context that stays valid until it is
     /// replaced or detached with null, or this `Context` is dropped.
     pub unsafe fn set_target(&mut self, cr: *mut cairo_t) {
+        self.target = cr;
         // SAFETY: upheld by the caller.
         unsafe { ffi::vtd_set_target(self.raw.as_ptr(), cr) }
     }
@@ -257,6 +261,38 @@ impl Context {
     pub fn pop_clip(&mut self) {
         // SAFETY: the context and its target are live.
         unsafe { ffi::vtd_pop_clip(self.raw.as_ptr()) }
+    }
+
+    /// Draw into a temporary surface as large as the current clip, until
+    /// [`Self::pop_group`].
+    pub fn push_group(&mut self) {
+        if !self.target.is_null() {
+            // SAFETY: the target is live, see `set_target`.
+            unsafe { cairo_sys::cairo_push_group(self.target) }
+        }
+    }
+
+    /// Replace the rectangle's contents with what was drawn since [`Self::push_group`].
+    ///
+    /// Cairo cuts glyphs off at their nominal extents when a clip cuts into them,
+    /// but not otherwise. Drawing with more room than is kept makes the pixels
+    /// independent of how much is repainted at once.
+    pub fn pop_group(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let cr = self.target;
+        if cr.is_null() {
+            return;
+        }
+        // SAFETY: the target is live, and the caller has pushed a group.
+        unsafe {
+            cairo_sys::cairo_pop_group_to_source(cr);
+            cairo_sys::cairo_save(cr);
+            cairo_sys::cairo_new_path(cr);
+            cairo_sys::cairo_rectangle(cr, x.into(), y.into(), w.into(), h.into());
+            cairo_sys::cairo_clip(cr);
+            cairo_sys::cairo_set_operator(cr, cairo_sys::OPERATOR_SOURCE);
+            cairo_sys::cairo_paint(cr);
+            cairo_sys::cairo_restore(cr);
+        }
     }
 
     /// Replace the rectangle's contents, alpha included.

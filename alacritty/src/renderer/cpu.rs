@@ -620,7 +620,16 @@ impl CpuRenderer {
             painted += bands.filter(|&band| band > 0 && band <= layout.lines).count()
                 * (columns.end.min(units - 1) - columns.start.max(1));
 
-            self.context.push_clip(rect.x, rect.y, rect.width, rect.height);
+            // Everything reaching into the area is drawn into a group with room
+            // for all of it, of which only the area is kept.
+            let (dx, dy) = (5 * layout.cell_width, 3 * cell_height);
+            self.context.push_clip(
+                rect.x - dx,
+                rect.y - dy,
+                rect.width + 2 * dx,
+                rect.height + 2 * dy,
+            );
+            self.context.push_group();
             self.context.clear(
                 rect.x,
                 rect.y,
@@ -630,6 +639,7 @@ impl CpuRenderer {
                 f64::from(frame.opacity),
             );
             self.paint_area(size, &layout, &rows, rect);
+            self.context.pop_group(rect.x, rect.y, rect.width, rect.height);
             self.context.pop_clip();
 
             present.push(rect);
