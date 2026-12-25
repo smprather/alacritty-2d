@@ -226,6 +226,26 @@ impl XConnection {
         Ok(matched_monitor.to_owned())
     }
 
+    /// The whole screen as the only monitor, for servers without RandR 1.2.
+    fn screen_monitor(&self) -> MonitorHandle {
+        let screen = self.default_root();
+        let dimensions = (screen.width_in_pixels.into(), screen.height_in_pixels.into());
+        let millimeters = (screen.width_in_millimeters.into(), screen.height_in_millimeters.into());
+
+        MonitorHandle {
+            // Any XID which isn't zero, the dummy's.
+            id: screen.root,
+            name: "screen".into(),
+            scale_factor: self.scale_factor(dimensions, millimeters),
+            dimensions,
+            position: (0, 0),
+            refresh_rate_millihertz: None,
+            primary: true,
+            rect: util::AaRect::new((0, 0), dimensions),
+            video_modes: Vec::new(),
+        }
+    }
+
     fn query_monitor_list(&self) -> Result<Vec<MonitorHandle>, X11Error> {
         let root = self.default_root();
         let resources =
@@ -239,7 +259,12 @@ impl XConnection {
         }
 
         // Do this here so we do all of our requests in one shot.
-        let primary = self.xcb_connection().randr_get_output_primary(root.root)?.reply()?.output;
+        // Primary outputs came with RandR 1.3.
+        let primary = if self.randr_version() >= (1, 3) {
+            self.xcb_connection().randr_get_output_primary(root.root)?.reply()?.output
+        } else {
+            0
+        };
 
         let mut crtc_infos = Vec::with_capacity(crtc_cookies.len());
         for cookie in crtc_cookies {
@@ -276,7 +301,12 @@ impl XConnection {
         match *monitors_lock {
             Some(ref monitors) => Ok(monitors.clone()),
             None => {
-                let monitors = self.query_monitor_list()?;
+                // CRTCs and outputs came with RandR 1.2.
+                let monitors = if self.randr_version() >= (1, 2) {
+                    self.query_monitor_list()?
+                } else {
+                    vec![self.screen_monitor()]
+                };
                 if !DISABLE_MONITOR_LIST_CACHING {
                     *monitors_lock = Some(monitors.clone());
                 }

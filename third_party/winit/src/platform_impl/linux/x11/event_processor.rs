@@ -38,6 +38,8 @@ use crate::platform_impl::x11::{
     ScrollOrientation, UnownedWindow, WindowId,
 };
 
+mod core_events;
+
 /// The maximum amount of X modifiers to replay.
 pub const MAX_MOD_REPLAY_LEN: usize = 32;
 
@@ -50,7 +52,8 @@ pub struct EventProcessor {
     pub ime_event_receiver: ImeEventReceiver,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
-    pub xi2ext: ExtensionInformation,
+    /// `None` if the server lacks XInput 2 and input comes from core events.
+    pub xi2ext: Option<ExtensionInformation>,
     pub xkbext: ExtensionInformation,
     pub target: RootAEL,
     pub xkb_context: Context,
@@ -208,7 +211,13 @@ impl EventProcessor {
                 let wt = Self::window_target(&self.target);
                 let xev: GenericEventCookie =
                     match GenericEventCookie::from_event(wt.xconn.clone(), *xev) {
-                        Some(xev) if xev.extension() == self.xi2ext.major_opcode => xev,
+                        Some(xev)
+                            if self
+                                .xi2ext
+                                .is_some_and(|ext| xev.extension() == ext.major_opcode) =>
+                        {
+                            xev
+                        },
                         _ => return,
                     };
 
@@ -305,6 +314,25 @@ impl EventProcessor {
                     },
                     _ => {},
                 }
+            },
+            // These are selected with XInput 2 too, but then arrive as XInput 2 events.
+            xlib::ButtonPress | xlib::ButtonRelease if self.xi2ext.is_none() => {
+                self.core_button_input(xev.as_ref(), &mut callback)
+            },
+            xlib::MotionNotify if self.xi2ext.is_none() => {
+                self.core_mouse_motion(xev.as_ref(), &mut callback)
+            },
+            xlib::EnterNotify if self.xi2ext.is_none() => {
+                self.core_mouse_enter(xev.as_ref(), &mut callback)
+            },
+            xlib::LeaveNotify if self.xi2ext.is_none() => {
+                self.core_mouse_left(xev.as_ref(), &mut callback)
+            },
+            xlib::FocusIn if self.xi2ext.is_none() => {
+                self.core_focused(xev.as_ref(), &mut callback)
+            },
+            xlib::FocusOut if self.xi2ext.is_none() => {
+                self.core_unfocused(xev.as_ref(), &mut callback)
             },
             _ => {
                 if event_type == self.xkbext.first_event as _ {
@@ -1064,38 +1092,7 @@ impl EventProcessor {
             return;
         }
 
-        let event = match event.detail as u32 {
-            xlib::Button1 => {
-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Left }
-            },
-            xlib::Button2 => {
-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Middle }
-            },
-
-            xlib::Button3 => {
-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Right }
-            },
-
-            // Suppress emulated scroll wheel clicks, since we handle the real motion events for
-            // those. In practice, even clicky scroll wheels appear to be reported by
-            // evdev (and XInput2 in turn) as axis motion, so we don't otherwise
-            // special-case these button presses.
-            4..=7 => WindowEvent::MouseWheel {
-                device_id,
-                delta: match event.detail {
-                    4 => MouseScrollDelta::LineDelta(0.0, 1.0),
-                    5 => MouseScrollDelta::LineDelta(0.0, -1.0),
-                    6 => MouseScrollDelta::LineDelta(1.0, 0.0),
-                    7 => MouseScrollDelta::LineDelta(-1.0, 0.0),
-                    _ => unreachable!(),
-                },
-                phase: TouchPhase::Moved,
-            },
-            8 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Back },
-
-            9 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Forward },
-            x => WindowEvent::MouseInput { device_id, state, button: MouseButton::Other(x as u16) },
-        };
+        let event = button_event(device_id, event.detail as u32, state);
 
         let event = Event::WindowEvent { window_id, event };
         callback(&self.target, event);
@@ -1257,8 +1254,32 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
+        // The deviceid for this event is for a keyboard instead of a pointer,
+        // so we have to do a little extra work.
+        let pointer_id = self
+            .devices
+            .borrow()
+            .get(&DeviceId(xev.deviceid as xinput::DeviceId))
+            .map(|device| device.attachment)
+            .unwrap_or(2);
+
+        let position = PhysicalPosition::new(xev.event_x, xev.event_y);
+        self.focused(window, pointer_id as _, position, &mut callback);
+    }
+
+    fn focused<T: 'static, F>(
+        &mut self,
+        window: xproto::Window,
+        pointer_id: xinput::DeviceId,
+        position: PhysicalPosition<f64>,
+        mut callback: F,
+    ) where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let wt = Self::window_target(&self.target);
+
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
+            ime.borrow_mut().focus(window as XWindow).expect("Failed to focus input context");
         }
 
         if self.active_window == Some(window) {
@@ -1270,7 +1291,6 @@ impl EventProcessor {
         wt.update_listen_device_events(true);
 
         let window_id = mkwid(window);
-        let position = PhysicalPosition::new(xev.event_x, xev.event_y);
 
         if let Some(window) = self.with_window(window, Arc::clone) {
             window.shared_state_lock().has_focus = true;
@@ -1290,18 +1310,9 @@ impl EventProcessor {
 
         self.update_mods_from_query(window_id, &mut callback);
 
-        // The deviceid for this event is for a keyboard instead of a pointer,
-        // so we have to do a little extra work.
-        let pointer_id = self
-            .devices
-            .borrow()
-            .get(&DeviceId(xev.deviceid as xinput::DeviceId))
-            .map(|device| device.attachment)
-            .unwrap_or(2);
-
         let event = Event::WindowEvent {
             window_id,
-            event: WindowEvent::CursorMoved { device_id: mkdid(pointer_id as _), position },
+            event: WindowEvent::CursorMoved { device_id: mkdid(pointer_id), position },
         };
         callback(&self.target, event);
     }
@@ -1316,12 +1327,21 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
+        self.unfocused(window, &mut callback);
+    }
+
+    fn unfocused<T: 'static, F>(&mut self, window: xproto::Window, mut callback: F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let wt = Self::window_target(&self.target);
+
         if !self.window_exists(window) {
             return;
         }
 
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
+            ime.borrow_mut().unfocus(window as XWindow).expect("Failed to unfocus input context");
         }
 
         if self.active_window.take() == Some(window) {
@@ -1859,6 +1879,40 @@ impl EventProcessor {
 
     fn window_exists(&self, window_id: xproto::Window) -> bool {
         self.with_window(window_id, |_| ()).is_some()
+    }
+}
+
+/// What a press or release of X button number `detail` means.
+fn button_event(
+    device_id: crate::event::DeviceId,
+    detail: u32,
+    state: ElementState,
+) -> WindowEvent {
+    match detail {
+        xlib::Button1 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Left },
+        xlib::Button2 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Middle },
+
+        xlib::Button3 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Right },
+
+        // Suppress emulated scroll wheel clicks, since we handle the real motion events for
+        // those. In practice, even clicky scroll wheels appear to be reported by
+        // evdev (and XInput2 in turn) as axis motion, so we don't otherwise
+        // special-case these button presses.
+        4..=7 => WindowEvent::MouseWheel {
+            device_id,
+            delta: match detail {
+                4 => MouseScrollDelta::LineDelta(0.0, 1.0),
+                5 => MouseScrollDelta::LineDelta(0.0, -1.0),
+                6 => MouseScrollDelta::LineDelta(1.0, 0.0),
+                7 => MouseScrollDelta::LineDelta(-1.0, 0.0),
+                _ => unreachable!(),
+            },
+            phase: TouchPhase::Moved,
+        },
+        8 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Back },
+
+        9 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Forward },
+        x => WindowEvent::MouseInput { device_id, state, button: MouseButton::Other(x as u16) },
     }
 }
 

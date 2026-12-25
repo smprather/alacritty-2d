@@ -11,6 +11,7 @@ use super::ffi;
 use super::monitor::MonitorHandle;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::{self, ConnectionExt};
 use x11rb::resource_manager;
 use x11rb::xcb_ffi::XCBConnection;
@@ -49,8 +50,11 @@ pub struct XConnection {
     /// The resource database.
     database: RwLock<resource_manager::Database>,
 
-    /// RandR version.
+    /// RandR version, (0, 0) without the extension.
     randr_version: (u32, u32),
+
+    /// Whether the server speaks XInput 2. Without it input comes from core events.
+    xi2: bool,
 
     /// Atom for the XSettings screen.
     xsettings_screen: Option<xproto::Atom>,
@@ -109,9 +113,20 @@ impl XConnection {
         // Load the RandR version.
         let randr_version = xcb
             .randr_query_version(1, 3)
-            .expect("failed to request XRandR version")
-            .reply()
-            .expect("failed to query XRandR version");
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map_or((0, 0), |reply| (reply.major_version, reply.minor_version));
+
+        // Servers with XInput 1 only, such as nxagent, reject this request, and x11rb
+        // fails it right away when the extension is missing altogether.
+        let xi2 = xcb
+            .xinput_xi_query_version(2, 3)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.major_version >= 2);
+        if !xi2 {
+            tracing::info!("X server lacks XInput 2, using core input events");
+        }
 
         let xsettings_screen = Self::new_xsettings_screen(&xcb, default_screen);
         if xsettings_screen.is_none() {
@@ -137,7 +152,8 @@ impl XConnection {
             monitor_handles: Mutex::new(None),
             database: RwLock::new(database),
             cursor_cache: Default::default(),
-            randr_version: (randr_version.major_version, randr_version.minor_version),
+            randr_version,
+            xi2,
             xsettings_screen,
         })
     }
@@ -182,6 +198,11 @@ impl XConnection {
     #[inline]
     pub fn randr_version(&self) -> (u32, u32) {
         self.randr_version
+    }
+
+    #[inline]
+    pub fn has_xi2(&self) -> bool {
+        self.xi2
     }
 
     /// Get the underlying XCB connection.

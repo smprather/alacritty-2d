@@ -19,7 +19,7 @@ use tracing::warn;
 
 use x11rb::connection::RequestConnection;
 use x11rb::errors::{ConnectError, ConnectionError, IdsExhausted, ReplyError};
-use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xinput;
 use x11rb::protocol::xkb;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::x11_utils::X11Error as LogicalError;
@@ -173,6 +173,15 @@ impl<T: 'static> Clone for EventLoopProxy<T> {
 
 impl<T: 'static> EventLoop<T> {
     pub(crate) fn new(xconn: Arc<XConnection>) -> EventLoop<T> {
+        // nxagent answers an XInput request it doesn't know with two errors. The second
+        // isn't anyone's reply, so it reaches Xlib's handler. Collect it here, before it
+        // fails some later request's error check.
+        if !xconn.has_xi2() {
+            if let Err(err) = xconn.sync_with_server() {
+                tracing::debug!("Ignoring the XInput 2 probe's error: {err}");
+            }
+        }
+
         let root = xconn.default_root().root;
         let atoms = xconn.atoms();
 
@@ -217,27 +226,24 @@ impl<T: 'static> EventLoop<T> {
 
         let ime = ime.ok().map(RefCell::new);
 
-        let randr_event_offset =
-            xconn.select_xrandr_input(root).expect("Failed to query XRandR extension");
+        // Zero is no event's type, so without RandR nothing matches it.
+        let randr_event_offset = xconn.select_xrandr_input(root).unwrap_or_else(|err| {
+            warn!("No XRandR events: {err}");
+            0
+        });
 
-        let xi2ext = xconn
-            .xcb_connection()
-            .extension_information(xinput::X11_EXTENSION_NAME)
-            .expect("Failed to query XInput extension")
-            .expect("X server missing XInput extension");
+        let xi2ext = xconn.has_xi2().then(|| {
+            xconn
+                .xcb_connection()
+                .extension_information(xinput::X11_EXTENSION_NAME)
+                .expect("Failed to query XInput extension")
+                .expect("X server missing XInput extension")
+        });
         let xkbext = xconn
             .xcb_connection()
             .extension_information(xkb::X11_EXTENSION_NAME)
             .expect("Failed to query XKB extension")
             .expect("X server missing XKB extension");
-
-        // Check for XInput2 support.
-        xconn
-            .xcb_connection()
-            .xinput_xi_query_version(2, 3)
-            .expect("Failed to send XInput2 query version request")
-            .reply()
-            .expect("Error while checking for XInput2 query version reply");
 
         xconn.update_cached_wm_info(root);
 
@@ -335,13 +341,15 @@ impl<T: 'static> EventLoop<T> {
         // (The request buffer is flushed during `init_device`)
         let xconn = &EventProcessor::window_target(&event_processor.target).xconn;
 
-        xconn
-            .select_xinput_events(
-                root,
-                ALL_DEVICES,
-                x11rb::protocol::xinput::XIEventMask::HIERARCHY,
-            )
-            .expect_then_ignore_error("Failed to register for XInput2 device hotplug events");
+        if xconn.has_xi2() {
+            xconn
+                .select_xinput_events(
+                    root,
+                    ALL_DEVICES,
+                    x11rb::protocol::xinput::XIEventMask::HIERARCHY,
+                )
+                .expect_then_ignore_error("Failed to register for XInput2 device hotplug events");
+        }
 
         xconn
             .select_xkb_events(
@@ -352,7 +360,9 @@ impl<T: 'static> EventLoop<T> {
             )
             .unwrap();
 
-        event_processor.init_device(ALL_DEVICES);
+        if event_processor.xi2ext.is_some() {
+            event_processor.init_device(ALL_DEVICES);
+        }
 
         EventLoop {
             loop_running: false,
@@ -655,6 +665,11 @@ impl ActiveEventLoop {
 
     /// Update the device event based on window focus.
     pub fn update_listen_device_events(&self, focus: bool) {
+        // Raw device events are XInput 2 only.
+        if !self.xconn.has_xi2() {
+            return;
+        }
+
         let device_events = self.device_events.get() == DeviceEvents::Always
             || (focus && self.device_events.get() == DeviceEvents::WhenFocused);
 

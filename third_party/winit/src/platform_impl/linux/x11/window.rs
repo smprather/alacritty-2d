@@ -272,6 +272,16 @@ impl UnownedWindow {
                 | EventMask::POINTER_MOTION
                 | EventMask::PROPERTY_CHANGE;
 
+            // Without XInput 2 these have to come as core events too.
+            let event_mask = if xconn.has_xi2() {
+                event_mask
+            } else {
+                event_mask
+                    | EventMask::FOCUS_CHANGE
+                    | EventMask::ENTER_WINDOW
+                    | EventMask::LEAVE_WINDOW
+            };
+
             aux = aux.event_mask(event_mask).border_pixel(0);
 
             if window_attrs.platform_specific.x11.override_redirect {
@@ -490,18 +500,20 @@ impl UnownedWindow {
             leap!(result).ignore_error();
 
             // Select XInput2 events
-            let mask = xinput::XIEventMask::MOTION
-                | xinput::XIEventMask::BUTTON_PRESS
-                | xinput::XIEventMask::BUTTON_RELEASE
-                | xinput::XIEventMask::ENTER
-                | xinput::XIEventMask::LEAVE
-                | xinput::XIEventMask::FOCUS_IN
-                | xinput::XIEventMask::FOCUS_OUT
-                | xinput::XIEventMask::TOUCH_BEGIN
-                | xinput::XIEventMask::TOUCH_UPDATE
-                | xinput::XIEventMask::TOUCH_END;
-            leap!(xconn.select_xinput_events(window.xwindow, super::ALL_MASTER_DEVICES, mask))
-                .ignore_error();
+            if xconn.has_xi2() {
+                let mask = xinput::XIEventMask::MOTION
+                    | xinput::XIEventMask::BUTTON_PRESS
+                    | xinput::XIEventMask::BUTTON_RELEASE
+                    | xinput::XIEventMask::ENTER
+                    | xinput::XIEventMask::LEAVE
+                    | xinput::XIEventMask::FOCUS_IN
+                    | xinput::XIEventMask::FOCUS_OUT
+                    | xinput::XIEventMask::TOUCH_BEGIN
+                    | xinput::XIEventMask::TOUCH_UPDATE
+                    | xinput::XIEventMask::TOUCH_END;
+                leap!(xconn.select_xinput_events(window.xwindow, super::ALL_MASTER_DEVICES, mask))
+                    .ignore_error();
+            }
 
             // Set visibility (map window)
             if window_attrs.visible {
@@ -521,8 +533,9 @@ impl UnownedWindow {
                     ffi::True,
                     &mut supported_ptr,
                 );
+                // Old servers can lack it. Held keys then look pressed anew each repeat.
                 if supported_ptr == ffi::False {
-                    return Err(os_error!(OsError::Misc("`XkbSetDetectableAutoRepeat` failed")));
+                    warn!("`XkbSetDetectableAutoRepeat` failed");
                 }
             }
 

@@ -50,10 +50,30 @@ impl XConnection {
         window: xproto::Window,
         device_id: u16,
     ) -> Result<xinput::XIQueryPointerReply, X11Error> {
+        if !self.has_xi2() {
+            return self.query_core_pointer(window);
+        }
+
         self.xcb_connection()
             .xinput_xi_query_pointer(window, device_id)?
             .reply()
             .map_err(Into::into)
+    }
+
+    /// `query_pointer` without XInput 2, filling in only the position.
+    fn query_core_pointer(
+        &self,
+        window: xproto::Window,
+    ) -> Result<xinput::XIQueryPointerReply, X11Error> {
+        let reply = self.xcb_connection().query_pointer(window)?.reply()?;
+        let fp1616 = |v: i16| i32::from(v) << 16;
+        Ok(xinput::XIQueryPointerReply {
+            root_x: fp1616(reply.root_x),
+            root_y: fp1616(reply.root_y),
+            win_x: fp1616(reply.win_x),
+            win_y: fp1616(reply.win_y),
+            ..Default::default()
+        })
     }
 
     fn lookup_utf8_inner(

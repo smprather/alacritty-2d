@@ -101,6 +101,17 @@ impl XConnection {
                 return None;
             },
         };
+
+        let scale_factor = self.scale_factor(
+            (crtc.width.into(), crtc.height.into()),
+            (output_info.mm_width as _, output_info.mm_height as _),
+        );
+
+        Some((name, scale_factor, modes))
+    }
+
+    /// The DPI scale factor of an area of the screen.
+    pub(crate) fn scale_factor(&self, size_px: (u32, u32), size_mm: (u64, u64)) -> f64 {
         // Override DPI if `WINIT_X11_SCALE_FACTOR` variable is set
         let deprecated_dpi_override = env::var("WINIT_HIDPI_FACTOR").ok();
         if deprecated_dpi_override.is_some() {
@@ -128,10 +139,7 @@ impl XConnection {
         );
 
         let scale_factor = match dpi_env {
-            EnvVarDPI::Randr => calc_dpi_factor(
-                (crtc.width.into(), crtc.height.into()),
-                (output_info.mm_width as _, output_info.mm_height as _),
-            ),
+            EnvVarDPI::Randr => calc_dpi_factor(size_px, size_mm),
             EnvVarDPI::Scale(dpi_override) => {
                 if !validate_scale_factor(dpi_override) {
                     panic!(
@@ -145,15 +153,12 @@ impl XConnection {
                 if let Some(dpi) = self.get_xft_dpi() {
                     dpi / 96.
                 } else {
-                    calc_dpi_factor(
-                        (crtc.width.into(), crtc.height.into()),
-                        (output_info.mm_width as _, output_info.mm_height as _),
-                    )
+                    calc_dpi_factor(size_px, size_mm)
                 }
             },
         };
 
-        Some((name, scale_factor, modes))
+        scale_factor
     }
 
     pub fn set_crtc_config(
