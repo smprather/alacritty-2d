@@ -196,6 +196,9 @@ struct VtdContext {
     VtdMetrics metrics{};
     cairo_t *cr{nullptr};
     int clips{0};
+    /* Clips pushed inside a batch, each within the one before. Cairo doesn't
+     * have them; they travel with what is drawn. */
+    std::vector<vtd::Box> batch_clips{};
     std::vector<Request> requests{};
 
     /* The surface VTE's cached undercurl was made for. The cache lives on that
@@ -221,6 +224,47 @@ struct VtdContext {
     }
 
     void flush() { batch.flush(cr); }
+
+    void clip_changed()
+    {
+        batch.set_clip(batch_clips.empty() ? std::nullopt
+                                           : std::optional<vtd::Box>{batch_clips.back()});
+    }
+
+    void clip(vtd::Box const &box)
+    {
+        cairo_save(cr);
+        cairo_new_path(cr);
+        cairo_rectangle(cr, box.x0, box.y0, std::max(box.x1 - box.x0, 0),
+                        std::max(box.y1 - box.y0, 0));
+        cairo_clip(cr);
+    }
+
+    /* Draw without the batch, after what is in it and within its clip. */
+    template<typename F>
+    void direct(F &&f)
+    {
+        flush();
+        if (batch_clips.empty()) {
+            f();
+            return;
+        }
+        clip(batch_clips.back());
+        f();
+        cairo_restore(cr);
+    }
+
+    /* Make the batch's clips Cairo's, for when batching ends inside them. */
+    void materialize_clips()
+    {
+        flush();
+        for (auto const &box : batch_clips) {
+            clip(box);
+            clips++;
+        }
+        batch_clips.clear();
+        clip_changed();
+    }
 
     /* Caching assumes whole pixels. */
     bool prepare_cache()
@@ -423,7 +467,6 @@ VtdContext::draw_text(Request const *requests, size_t n, uint32_t attr, Rgb cons
     };
 
     auto const source = [&] {
-        flush();
         cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         cairo_set_source_rgba(cr, color.red / 65535., color.green / 65535.,
                               color.blue / 65535., 1.0);
@@ -444,8 +487,10 @@ VtdContext::draw_text(Request const *requests, size_t n, uint32_t attr, Rgb cons
                                            metrics.cell_width * columns, metrics.cell_height,
                                            margin, paint_shape);
             if (!draw_shape(shape, cx, cy, color)) {
-                source();
-                paint_shape(cr, cx, cy, paint.color);
+                direct([&] {
+                    source();
+                    paint_shape(cr, cx, cy, paint.color);
+                });
             }
             continue;
         }
@@ -472,9 +517,11 @@ VtdContext::draw_text(Request const *requests, size_t n, uint32_t attr, Rgb cons
                          can_batch(run->item->analysis.font, run->glyphs);
             }
             if (!plain) {
-                source();
-                cairo_move_to(cr, x, y);
-                pango_cairo_show_layout_line(cr, line);
+                direct([&] {
+                    source();
+                    cairo_move_to(cr, x, y);
+                    pango_cairo_show_layout_line(cr, line);
+                });
                 break;
             }
             int advance = 0;
@@ -493,9 +540,11 @@ VtdContext::draw_text(Request const *requests, size_t n, uint32_t attr, Rgb cons
             if (can_batch(pango_font, string)) {
                 draw_glyph_string(pango_font, string, x, y, paint);
             } else {
-                source();
-                cairo_move_to(cr, x, y);
-                pango_cairo_show_glyph_string(cr, pango_font, string);
+                direct([&] {
+                    source();
+                    cairo_move_to(cr, x, y);
+                    pango_cairo_show_glyph_string(cr, pango_font, string);
+                });
             }
             break;
         }
@@ -598,8 +647,9 @@ VtdContext::draw_cells(VtdCell const *cells, size_t n, VtdStyle const &style)
                     cr, {vtd::UNDERCURL, 1, thickness, int(fraction * 1024), 0, 0},
                     left, top, column_width, height, 2 * thickness + 4, paint);
                 if (!draw_shape(shape, left, top, dc)) {
-                    flush();
-                    d.draw_undercurl(left, y, thickness, 1, spec.scale_factor, &dc);
+                    direct([&] {
+                        d.draw_undercurl(left, y, thickness, 1, spec.scale_factor, &dc);
+                    });
                 }
             }
         };
@@ -657,8 +707,7 @@ VtdContext::draw_cells(VtdCell const *cells, size_t n, VtdStyle const &style)
             if (style.overline)
                 line(xl, y + top, xr - 1, y + top + thickness - 1, fg);
             if (style.boxed) {
-                flush();
-                d.draw_rectangle(xl, y, xr - xl, row_height, &fg);
+                direct([&] { d.draw_rectangle(xl, y, xr - xl, row_height, &fg); });
             }
         }
     }
@@ -827,6 +876,8 @@ vtd_set_target(VtdContext *ctx, cairo_t *cr)
         if (cr != ctx->cr) {
             ctx->flush();
             ctx->batch_depth = 0;
+            ctx->batch_clips.clear();
+            ctx->clip_changed();
         }
         /* Clips belong to the target they were pushed on. */
         for (; ctx->clips > 0 && cr != ctx->cr; ctx->clips--)
@@ -845,12 +896,17 @@ vtd_push_clip(VtdContext *ctx, int x, int y, int width, int height)
         std::lock_guard<std::mutex> guard{s_lock};
         if (!ctx->cr)
             return;
-        ctx->flush();
+        vtd::Box box{x, y, x + std::max(width, 0), y + std::max(height, 0)};
+        if (ctx->batch_depth && ctx->prepare_cache()) {
+            if (!ctx->batch_clips.empty())
+                box = ctx->batch_clips.back().intersect(box);
+            ctx->batch_clips.push_back(box);
+            ctx->clip_changed();
+            return;
+        }
+        ctx->materialize_clips();
         /* Not through DrawingCairo: clipping must work before set_font. */
-        cairo_save(ctx->cr);
-        cairo_new_path(ctx->cr);
-        cairo_rectangle(ctx->cr, x, y, std::max(width, 0), std::max(height, 0));
-        cairo_clip(ctx->cr);
+        ctx->clip(box);
         ctx->clips++;
     } catch (...) {
     }
@@ -863,6 +919,11 @@ vtd_pop_clip(VtdContext *ctx)
         return;
     try {
         std::lock_guard<std::mutex> guard{s_lock};
+        if (ctx->cr && !ctx->batch_clips.empty()) {
+            ctx->batch_clips.pop_back();
+            ctx->clip_changed();
+            return;
+        }
         if (!ctx->cr || ctx->clips == 0)
             return;
         ctx->flush();
@@ -907,8 +968,7 @@ vtd_stroke_rect(VtdContext *ctx, int x, int y, int width, int height, VtdColor c
         return;
     drawing(ctx, [&](DrawingCairo &d) {
         auto const c = rgb(color);
-        ctx->flush();
-        d.draw_rectangle(x, y, width, height, &c);
+        ctx->direct([&] { d.draw_rectangle(x, y, width, height, &c); });
     });
 }
 
@@ -926,7 +986,7 @@ vtd_end_batch(VtdContext *ctx)
         return;
     try {
         std::lock_guard<std::mutex> guard{s_lock};
-        ctx->flush();
+        ctx->materialize_clips();
     } catch (...) {
         ctx->batch.discard();
     }
@@ -939,7 +999,8 @@ vtd_set_caching(VtdContext *ctx, bool caching)
         return;
     try {
         std::lock_guard<std::mutex> guard{s_lock};
-        ctx->flush();
+        if (ctx->cr)
+            ctx->materialize_clips();
         ctx->caching = caching;
     } catch (...) {
     }

@@ -325,7 +325,19 @@ fn mixed(ctx: &mut Context) {
                 let width = x - cells[0].x;
                 ctx.clear(cells[0].x, y, width, m.cell_height, colors[2], 0.4);
             }
+            // Clips which cut into the glyphs, and clips which leave them whole, also nested.
+            let width = x - cells[0].x;
+            let clips = n % 4;
+            if clips > 0 {
+                ctx.push_clip(cells[0].x - m.cell_width, y - 2, width + m.cell_width * 2, m.cell_height + 4);
+            }
+            if clips > 1 {
+                ctx.push_clip(cells[0].x + 3, y + clips as i32 * 2, width - 7, m.cell_height - 6);
+            }
             ctx.draw_cells(&cells, &style);
+            for _ in 0..clips.min(2) {
+                ctx.pop_clip();
+            }
             if n % 8 == 0 {
                 ctx.fill_rect(cells[0].x + 3, y + 5, 25, 7, colors[1], 0.5);
             }

@@ -1,5 +1,6 @@
 //! Terminal window context.
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fs::File;
 use std::io::Write;
@@ -50,6 +51,7 @@ pub struct WindowContext {
     pub message_buffer: MessageBuffer,
     pub display: Display,
     pub dirty: bool,
+    pub input_at: Cell<Option<Instant>>,
     event_queue: Vec<WinitEvent<Event>>,
     terminal: Arc<FairMutex<Term<EventProxy>>>,
     cursor_blink_timed_out: bool,
@@ -279,6 +281,7 @@ impl WindowContext {
             mouse: Default::default(),
             touch: Default::default(),
             dirty: Default::default(),
+            input_at: Default::default(),
         })
     }
 
@@ -469,6 +472,7 @@ impl WindowContext {
             mouse: &mut self.mouse,
             touch: &mut self.touch,
             dirty: &mut self.dirty,
+            input_at: &self.input_at,
             occluded: &mut self.occluded,
             terminal: &mut terminal,
             #[cfg(not(windows))]
