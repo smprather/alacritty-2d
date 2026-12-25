@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::error;
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
@@ -25,6 +25,15 @@ pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 
 /// Max bytes to read from the PTY while the terminal is locked.
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
+
+/// Longest time to stop reading for, while a full-screen program is ahead of the frames.
+const MAX_HOLD: Duration = Duration::from_millis(120);
+
+/// How often to check whether the frame was drawn.
+const HOLD_CHECK: Duration = Duration::from_millis(3);
+
+/// Output is never held up for this long after input, so that its echo isn't either.
+const INPUT_GRACE: Duration = Duration::from_millis(500);
 
 /// Messages that may be sent to the `EventLoop`.
 #[derive(Debug)]
@@ -91,7 +100,10 @@ where
     fn drain_recv_channel(&mut self, state: &mut State) -> bool {
         while let Some(msg) = self.rx.recv() {
             match msg {
-                Msg::Input(input) => state.write_list.push_back(input),
+                Msg::Input(input) => {
+                    state.last_input = Some(Instant::now());
+                    state.write_list.push_back(input);
+                },
                 Msg::Resize(window_size) => self.pty.on_resize(window_size),
                 Msg::Shutdown => return false,
             }
@@ -106,7 +118,7 @@ where
         state: &mut State,
         buf: &mut [u8],
         mut writer: Option<&mut X>,
-    ) -> io::Result<()>
+    ) -> io::Result<bool>
     where
         X: Write,
     {
@@ -116,6 +128,7 @@ where
         // Reserve the next terminal lock for PTY reading.
         let _terminal_lease = Some(self.terminal.lease());
         let mut terminal = None;
+        let mut ahead = false;
 
         loop {
             // Read from the PTY.
@@ -160,9 +173,10 @@ where
 
             processed += unprocessed;
             unprocessed = 0;
+            ahead = terminal.is_ahead_of_frames();
 
             // Assure we're not blocking the terminal too long unnecessarily.
-            if processed >= MAX_LOCKED_READ {
+            if ahead || processed >= MAX_LOCKED_READ {
                 break;
             }
         }
@@ -172,7 +186,7 @@ where
             self.event_proxy.send_event(Event::Wakeup);
         }
 
-        Ok(())
+        Ok(ahead)
     }
 
     #[inline]
@@ -229,11 +243,18 @@ where
                 None
             };
 
+            // Since when the PTY isn't read, to let the display catch up.
+            let mut held: Option<Instant> = None;
+
             'event_loop: loop {
                 // Wakeup the event loop when a synchronized update timeout was reached.
                 let handler = state.parser.sync_timeout();
-                let timeout =
-                    handler.sync_timeout().map(|st| st.saturating_duration_since(Instant::now()));
+                let sync_timeout = handler.sync_timeout();
+                let mut timeout =
+                    sync_timeout.map(|st| st.saturating_duration_since(Instant::now()));
+                if held.is_some() {
+                    timeout = Some(timeout.map_or(HOLD_CHECK, |timeout| timeout.min(HOLD_CHECK)));
+                }
 
                 events.clear();
                 if let Err(err) = self.poll.wait(&mut events, timeout) {
@@ -247,7 +268,8 @@ where
                 }
 
                 // Handle synchronized update timeout.
-                if events.is_empty() && self.rx.peek().is_none() {
+                let sync_expired = held.is_none() || sync_timeout.is_some_and(|st| st <= Instant::now());
+                if events.is_empty() && self.rx.peek().is_none() && sync_expired {
                     state.parser.stop_sync(&mut *self.terminal.lock());
                     self.event_proxy.send_event(Event::Wakeup);
                     continue;
@@ -283,8 +305,11 @@ where
                             }
 
                             if event.readable {
-                                if let Err(err) = self.pty_read(&mut state, &mut buf, pipe.as_mut())
-                                {
+                                let result = self.pty_read(&mut state, &mut buf, pipe.as_mut());
+                                if matches!(result, Ok(true)) && !state.had_recent_input() {
+                                    held = Some(Instant::now());
+                                }
+                                if let Err(err) = result {
                                     // On Linux, a `read` on the master side of a PTY can fail
                                     // with `EIO` if the client side hangs up.  In that case,
                                     // just loop back round for the inevitable `Exited` event.
@@ -311,10 +336,28 @@ where
                     }
                 }
 
-                // Register write interest if necessary.
+                // Read again once the display caught up, or is not going to, or on input.
+                if let Some(since) = held {
+                    let done = if since.elapsed() >= MAX_HOLD {
+                        self.terminal.lock().skip_frame();
+                        true
+                    } else {
+                        state.had_recent_input()
+                            || self
+                                .terminal
+                                .try_lock_unfair()
+                                .is_some_and(|terminal| !terminal.is_ahead_of_frames())
+                    };
+                    if done {
+                        held = None;
+                    }
+                }
+
+                // Register read and write interest if necessary.
                 let needs_write = state.needs_write();
-                if needs_write != interest.writable {
+                if needs_write != interest.writable || held.is_none() != interest.readable {
                     interest.writable = needs_write;
+                    interest.readable = held.is_none();
 
                     // Re-register with new interest.
                     self.pty.reregister(&self.poll, interest, poll_opts).unwrap();
@@ -407,9 +450,15 @@ pub struct State {
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<Writing>,
     parser: ansi::Processor,
+    last_input: Option<Instant>,
 }
 
 impl State {
+    #[inline]
+    fn had_recent_input(&self) -> bool {
+        self.last_input.is_some_and(|at| at.elapsed() < INPUT_GRACE)
+    }
+
     #[inline]
     fn ensure_next(&mut self) {
         if self.writing.is_none() {

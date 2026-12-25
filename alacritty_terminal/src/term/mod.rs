@@ -325,6 +325,12 @@ pub struct Term<T> {
     /// Information about damaged cells.
     damage: TermDamageState,
 
+    /// Whether full-screen programs have to wait for frames, see [`Term::is_ahead_of_frames`].
+    pace_output: bool,
+
+    /// Characters printed since the last frame.
+    printed: usize,
+
     /// Config directly for the terminal.
     config: Config,
 }
@@ -437,6 +443,8 @@ impl<T> Term<T> {
             cursor_style: Default::default(),
             colors: color::Colors::default(),
             title_stack: Default::default(),
+            pace_output: false,
+            printed: 0,
             is_focused: Default::default(),
             selection: Default::default(),
             title: Default::default(),
@@ -488,6 +496,29 @@ impl<T> Term<T> {
     /// Resets the terminal damage information.
     pub fn reset_damage(&mut self) {
         self.damage.reset(self.columns());
+        self.printed = 0;
+    }
+
+    /// Make full-screen programs wait while they are ahead of the frames being drawn.
+    pub fn set_pace_output(&mut self, pace_output: bool) {
+        self.pace_output = pace_output;
+    }
+
+    /// Whether a full-screen program has printed more than anyone will get to see.
+    ///
+    /// Once the screen was rewritten twice since the last frame, reading on only replaces what
+    /// was never drawn. A program like tmux notices when its output isn't read, and skips
+    /// screens itself, which saves both sides the work. Output outside of the alternate screen
+    /// goes to the scrollback, so it is never held up.
+    pub(crate) fn is_ahead_of_frames(&self) -> bool {
+        self.pace_output
+            && self.mode.contains(TermMode::ALT_SCREEN)
+            && self.printed > 2 * self.columns() * self.screen_lines()
+    }
+
+    /// Stop waiting for a frame which doesn't come.
+    pub(crate) fn skip_frame(&mut self) {
+        self.printed = 0;
     }
 
     #[inline]
@@ -1065,6 +1096,7 @@ impl<T: EventListener> Handler for Term<T> {
             Some(width) => width,
             None => return,
         };
+        self.printed += width;
 
         // Handle zero-width characters.
         if width == 0 {
@@ -2517,6 +2549,37 @@ mod tests {
     use crate::term::cell::{Cell, Flags};
     use crate::term::test::{TermSize, mock_term};
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
+
+    #[test]
+    fn only_full_screen_programs_wait_for_frames() {
+        let size = TermSize::new(10, 4);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let print = |term: &mut Term<VoidListener>, count| {
+            for _ in 0..count {
+                term.input('x');
+            }
+        };
+
+        // Everything in the scrollback is worth reading.
+        term.set_pace_output(true);
+        print(&mut term, 1000);
+        assert!(!term.is_ahead_of_frames());
+
+        term.set_private_mode(NamedPrivateMode::SwapScreenAndSetRestoreCursor.into());
+        term.reset_damage();
+        print(&mut term, 80);
+        assert!(!term.is_ahead_of_frames());
+        print(&mut term, 1);
+        assert!(term.is_ahead_of_frames());
+
+        // A frame was drawn.
+        term.reset_damage();
+        assert!(!term.is_ahead_of_frames());
+
+        print(&mut term, 100);
+        term.set_pace_output(false);
+        assert!(!term.is_ahead_of_frames());
+    }
 
     #[test]
     fn scroll_display_page_up() {

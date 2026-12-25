@@ -1486,6 +1486,11 @@ impl Display {
         }
     }
 
+    /// Whether the CPU renderer is used.
+    pub fn is_cpu(&self) -> bool {
+        matches!(*self.backend, Backend::Cpu(_))
+    }
+
     /// Draw new output soon instead of with the next frame tick, if it likely answers what
     /// the user just did.
     ///

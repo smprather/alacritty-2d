@@ -217,7 +217,9 @@ impl WindowContext {
         // This object contains all of the state about what's being displayed. It's
         // wrapped in a clonable mutex since both the I/O loop and display need to
         // access it.
-        let terminal = Term::new(config.term_options(), &display.size_info, event_proxy.clone());
+        let mut terminal =
+            Term::new(config.term_options(), &display.size_info, event_proxy.clone());
+        terminal.set_pace_output(display.is_cpu());
         let terminal = Arc::new(FairMutex::new(terminal));
 
         // Create the PTY.
