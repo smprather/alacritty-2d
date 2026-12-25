@@ -1,7 +1,7 @@
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
-use std::{env, fs, io};
+use std::{env, fs, io, mem};
 
 use log::{debug, error, info, warn};
 use serde::Deserialize;
@@ -16,6 +16,8 @@ pub mod cursor;
 pub mod debug;
 pub mod font;
 pub mod general;
+#[cfg(feature = "lua")]
+mod lua;
 pub mod monitor;
 pub mod scrolling;
 pub mod selection;
@@ -59,6 +61,9 @@ pub enum Error {
 
     /// Invalid yaml.
     Yaml(YamlError),
+
+    /// Error in a Lua config.
+    Lua(String),
 }
 
 impl std::error::Error for Error {
@@ -69,6 +74,7 @@ impl std::error::Error for Error {
             Error::Toml(err) => err.source(),
             Error::TomlSe(err) => err.source(),
             Error::Yaml(err) => err.source(),
+            Error::Lua(_) => None,
         }
     }
 }
@@ -83,6 +89,7 @@ impl Display for Error {
             Error::Toml(err) => write!(f, "Config error: {err}"),
             Error::TomlSe(err) => write!(f, "Yaml conversion error: {err}"),
             Error::Yaml(err) => write!(f, "Config error: {err}"),
+            Error::Lua(err) => write!(f, "Config error: {err}"),
         }
     }
 }
@@ -119,25 +126,26 @@ impl From<YamlError> for Error {
 
 /// Load the configuration file.
 pub fn load(options: &mut Options) -> UiConfig {
-    let config_path = options
-        .config_file
-        .clone()
-        .or_else(|| installed_config("toml"))
-        .or_else(|| installed_config("yml"));
+    let config_path = options.config_file.clone().or_else(default_config);
 
     // Load the config using the following fallback behavior:
     //  - Config path + CLI overrides
     //  - CLI overrides
     //  - Default
+    // Files which were read, so they can be watched even when loading fails.
+    let mut config_paths = Vec::new();
     let mut config = config_path
         .as_ref()
-        .and_then(|config_path| load_from(config_path).ok())
+        .and_then(|config_path| load_from(config_path, &mut config_paths).ok())
         .unwrap_or_else(|| {
-            let mut config = UiConfig::default();
-            match config_path {
-                Some(config_path) => config.config_paths.push(config_path),
+            match &config_path {
+                // An error before reading any file still leaves the main one to watch.
+                Some(path) if config_paths.is_empty() => config_paths.push(path.clone()),
+                Some(_) => (),
                 None => info!(target: LOG_TARGET_CONFIG, "No config file found; using default"),
             }
+            let mut config = UiConfig::default();
+            config.config_paths = config_paths;
             config
         });
 
@@ -151,7 +159,7 @@ pub fn reload(config_path: &Path, options: &mut Options) -> Result<UiConfig> {
     debug!("Reloading configuration file: {config_path:?}");
 
     // Load config, propagating errors.
-    let mut config = load_from(config_path)?;
+    let mut config = load_from(config_path, &mut Vec::new())?;
 
     after_loading(&mut config, options);
 
@@ -165,8 +173,8 @@ fn after_loading(config: &mut UiConfig, options: &mut Options) {
 }
 
 /// Load configuration file and log errors.
-fn load_from(path: &Path) -> Result<UiConfig> {
-    match read_config(path) {
+fn load_from(path: &Path, config_paths: &mut Vec<PathBuf>) -> Result<UiConfig> {
+    match read_config(path, config_paths) {
         Ok(config) => Ok(config),
         Err(Error::Io(io)) if io.kind() == io::ErrorKind::NotFound => {
             error!(target: LOG_TARGET_CONFIG, "Unable to load config {path:?}: File not found");
@@ -180,13 +188,12 @@ fn load_from(path: &Path) -> Result<UiConfig> {
 }
 
 /// Deserialize configuration file from path.
-fn read_config(path: &Path) -> Result<UiConfig> {
-    let mut config_paths = Vec::new();
-    let config_value = parse_config(path, &mut config_paths, IMPORT_RECURSION_LIMIT)?;
+fn read_config(path: &Path, config_paths: &mut Vec<PathBuf>) -> Result<UiConfig> {
+    let config_value = parse_config(path, config_paths, IMPORT_RECURSION_LIMIT)?;
 
     // Deserialize to concrete type.
     let mut config = UiConfig::deserialize(config_value)?;
-    config.config_paths = config_paths;
+    config.config_paths = mem::take(config_paths);
 
     Ok(config)
 }
@@ -200,11 +207,27 @@ fn parse_config(
     config_paths.push(path.to_owned());
 
     // Deserialize the configuration file.
-    let config = deserialize_config(path, false)?;
+    let config =
+        if is_lua(path) { load_lua(path, config_paths)? } else { deserialize_config(path, false)? };
 
     // Merge config with imports.
     let imports = load_imports(&config, path, config_paths, recursion_limit);
     Ok(serde_utils::merge(imports, config))
+}
+
+/// Whether a config file is a Lua script.
+pub fn is_lua(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "lua")
+}
+
+#[cfg(feature = "lua")]
+fn load_lua(path: &Path, config_paths: &mut Vec<PathBuf>) -> Result<Value> {
+    lua::load(path, config_paths)
+}
+
+#[cfg(not(feature = "lua"))]
+fn load_lua(_path: &Path, _config_paths: &mut Vec<PathBuf>) -> Result<Value> {
+    Err(Error::Lua("this Alacritty was built without Lua support".into()))
 }
 
 /// Deserialize a configuration file.
@@ -361,6 +384,20 @@ fn prune_yaml_nulls(value: &mut serde_yaml::Value, warn_pruned: bool) {
     }
 }
 
+/// Find the installed config file which should be used.
+pub fn default_config() -> Option<PathBuf> {
+    // Lua wins over TOML in the same location, since someone who writes a script wants it used.
+    let suffixes: &[&str] = if cfg!(feature = "lua") { &["lua", "toml"] } else { &["toml"] };
+    let path = installed_config(suffixes).or_else(|| installed_config(&["yml"]))?;
+
+    let toml = path.with_extension("toml");
+    if is_lua(&path) && toml.exists() {
+        info!(target: LOG_TARGET_CONFIG, "Using {path:?}; ignoring {toml:?}");
+    }
+
+    Some(path)
+}
+
 /// Get the location of the first found default config file paths
 /// according to the following order:
 ///
@@ -369,43 +406,75 @@ fn prune_yaml_nulls(value: &mut serde_yaml::Value, warn_pruned: bool) {
 /// 3. $HOME/.config/alacritty/alacritty.toml
 /// 4. $HOME/.alacritty.toml
 /// 5. /etc/alacritty/alacritty.toml
+///
+/// Every suffix is tried in one location before moving on to the next.
 #[cfg(not(windows))]
-pub fn installed_config(suffix: &str) -> Option<PathBuf> {
-    let file_name = format!("alacritty.{suffix}");
+fn installed_config(suffixes: &[&str]) -> Option<PathBuf> {
+    // Locations as directory and file name prefix.
+    let mut locations = Vec::new();
 
     // Try using XDG location by default.
-    xdg::BaseDirectories::with_prefix("alacritty")
-        .find_config_file(&file_name)
-        .or_else(|| xdg::BaseDirectories::new().find_config_file(&file_name))
-        .or_else(|| {
-            if let Ok(home) = env::var("HOME") {
-                // Fallback path: $HOME/.config/alacritty/alacritty.toml.
-                let fallback = PathBuf::from(&home).join(".config/alacritty").join(&file_name);
-                if fallback.exists() {
-                    return Some(fallback);
-                }
-                // Fallback path: $HOME/.alacritty.toml.
-                let hidden_name = format!(".{file_name}");
-                let fallback = PathBuf::from(&home).join(hidden_name);
-                if fallback.exists() {
-                    return Some(fallback);
-                }
-            }
+    for xdg in [xdg::BaseDirectories::with_prefix("alacritty"), xdg::BaseDirectories::new()] {
+        let dirs = xdg.get_config_home().into_iter().chain(xdg.get_config_dirs());
+        locations.extend(dirs.map(|dir| (dir, "")));
+    }
 
-            let fallback = PathBuf::from("/etc/alacritty").join(&file_name);
-            fallback.exists().then_some(fallback)
-        })
+    if let Ok(home) = env::var("HOME") {
+        let home = PathBuf::from(home);
+        // Fallback path: $HOME/.config/alacritty/alacritty.toml.
+        locations.push((home.join(".config/alacritty"), ""));
+        // Fallback path: $HOME/.alacritty.toml.
+        locations.push((home, "."));
+    }
+
+    locations.push((PathBuf::from("/etc/alacritty"), ""));
+
+    find_config(&locations, suffixes)
 }
 
 #[cfg(windows)]
-pub fn installed_config(suffix: &str) -> Option<PathBuf> {
-    let file_name = format!("alacritty.{suffix}");
-    dirs::config_dir().map(|path| path.join("alacritty").join(file_name)).filter(|new| new.exists())
+fn installed_config(suffixes: &[&str]) -> Option<PathBuf> {
+    let dir = dirs::config_dir()?.join("alacritty");
+    find_config(&[(dir, "")], suffixes)
+}
+
+/// Find the first existing config file.
+fn find_config(locations: &[(PathBuf, &str)], suffixes: &[&str]) -> Option<PathBuf> {
+    locations
+        .iter()
+        .flat_map(|(dir, prefix)| {
+            suffixes.iter().map(move |suffix| dir.join(format!("{prefix}alacritty.{suffix}")))
+        })
+        .find(|path| path.exists())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let [user, system] = ["user", "system"].map(|name| dir.path().join(name));
+        fs::create_dir(&user).unwrap();
+        fs::create_dir(&system).unwrap();
+        let locations = [(user.clone(), ""), (user.clone(), "."), (system.clone(), "")];
+        let find = || find_config(&locations, &["lua", "toml"]);
+
+        assert_eq!(find(), None);
+
+        // Each location is checked for all suffixes before moving on.
+        for path in [
+            system.join("alacritty.toml"),
+            system.join("alacritty.lua"),
+            user.join(".alacritty.toml"),
+            user.join("alacritty.toml"),
+            user.join("alacritty.lua"),
+        ] {
+            fs::write(&path, "").unwrap();
+            assert_eq!(find(), Some(path));
+        }
+    }
 
     #[test]
     fn empty_config() {

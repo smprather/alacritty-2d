@@ -32,6 +32,7 @@ glutin = { version = "0.32.2", default-features = false, features = ["egl", "wgl
 home = "0.5.5"
 libc = "0.2"
 log = { version = "0.4", features = ["std", "serde"] }
+mlua = { version = "0.11.6", features = ["lua54", "vendored"], optional = true }
 notify = "8.0.0"
 parking_lot = "0.12.0"
 polling = "3.11.0"
@@ -89,7 +90,9 @@ windows-sys = { version = "0.59", features = [
 embed-resource = "3.0.2"
 
 [features]
-default = ["wayland", "x11"]
+default = ["wayland", "x11", "lua"]
+# Lua configuration files, with a bundled Lua 5.4.
+lua = ["dep:mlua"]
 x11 = [
     "copypasta/x11",
     "winit/x11",
