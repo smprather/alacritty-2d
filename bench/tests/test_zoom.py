@@ -26,6 +26,7 @@ class ZoomTest(XvfbFixture):
 
     def start(self, settings=None):
         build = load_builds()["candidate"]
+        self.assertEqual(build.kind, "xfce4-terminal")          # the keys and preference are its own
         if platform.platform_tag() != "el8" or not os.access(build.exec_path, os.X_OK):
             self.skipTest("the candidate is an EL8 build, built by build/build-all.sh")
         term = Terminal(build, self.display, "small", "dejavu", ["sleep", "60"], self.tmp,

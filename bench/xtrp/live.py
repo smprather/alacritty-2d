@@ -28,6 +28,7 @@ from xtrp import display as _display
 from xtrp import xlat
 from xtrp.metrics import DamageWatch, proc_cpu_s, summarize
 from xtrp.model import Build, RunKey
+from xtrp.terminal import KINDS
 
 # Typing first (the user's own case, tmux, right after the shell), then output.
 AUTO_WORKLOADS = ("shell-echo", "tmux-type-load", "tmux-type", "tmux-pane-switch", "nvim-type",
@@ -70,16 +71,17 @@ def live_latency(display, window=None, pick=False, samples=40):
     return {"window": window, "latency_ms": summarize(raw), "raw": raw, "multi_paint": multi}
 
 
-def live_startup(display, samples=5, env=None, launcher=("xfce4-terminal",)):
+def live_startup(display, samples=5, env=None, launcher=("xfce4-terminal",), kind=None):
     """Launch a terminal on `display` `samples` times and time each until its window is mapped, then
     close it again. Nothing is typed into it. `env` defaults to the caller's own environment, so the
     terminal starts the way it does for the user (their settings, their session bus)."""
     env = dict(os.environ if env is None else env)
     env["DISPLAY"] = display
+    startup_args = KINDS[kind or kind_of(launcher[-1])].startup_args
     raw = []
     for i in range(samples):
         title = "xtrp-startup-%d-%d" % (os.getpid(), i)
-        argv = list(launcher) + ["--disable-server", "--title", title, "-x", "sleep", "60"]
+        argv = list(launcher) + startup_args(title) + ["sleep", "60"]
         t0 = time.monotonic()
         proc = _display.spawn(argv, env, os.devnull)
         try:
@@ -207,14 +209,24 @@ def lsf_context(environ):
 
 
 def make_label(scenario, term, vte, host, note=None):
-    """The label every result carries: "<scenario> term-<version> vte-<version> <host>[ <note>]"."""
+    """The label every result carries: "<scenario> term-<version> vte-<version> <host>[ <note>]"
+    (an Alacritty: "alacritty-<version>" for the two middle parts)."""
     m = re.search(r"\d+\.\d+(?:\.\d+)?", term or "")
-    parts = [scenario, "term-" + (m.group(0) if m else "unknown"), "vte-" + (vte or "unknown"), host]
+    number = m.group(0) if m else "unknown"
+    if (term or "").startswith("alacritty"):
+        parts = [scenario, "alacritty-" + number, host]
+    else:
+        parts = [scenario, "term-" + number, "vte-" + (vte or "unknown"), host]
     return " ".join(parts + ([note] if note else []))
 
 
+def kind_of(exe):
+    """The build kind of an executable given only by path: by its file name."""
+    return "alacritty" if os.path.basename(exe).startswith("alacritty") else "xfce4-terminal"
+
+
 def live_build():
-    """The terminal under test: $XTRP_TERMINAL, else xfce4-terminal from PATH. It runs with a private
+    """The terminal under test: $XTRP_TERMINAL (Alacritty when its file name says so), else xfce4-terminal from PATH. It runs with a private
     HOME, so it is handed the user's XAUTHORITY and any library/data paths it may need."""
     exe = os.environ.get("XTRP_TERMINAL") or platform.tool("xfce4-terminal") or "xfce4-terminal"
     env = {k: os.environ[k] for k in _PASS_ENV if os.environ.get(k)}
@@ -222,7 +234,7 @@ def live_build():
         default = os.path.join(os.path.expanduser("~"), ".Xauthority")
         if os.path.exists(default):
             env["XAUTHORITY"] = default
-    return Build("live", exe, env)
+    return Build("live", exe, env, kind_of(exe))
 
 
 def _term_version(build, display):
@@ -481,7 +493,8 @@ def live_auto(display, scenario=None, note=None, workloads=AUTO_WORKLOADS, itera
     summary["env"] = env
     if startup_samples:
         say("startup: opening and closing a terminal window %d times" % startup_samples)
-        st = live_startup(display, samples=startup_samples, env=startup_env, launcher=[build.exec_path])
+        st = live_startup(display, samples=startup_samples, env=startup_env, launcher=[build.exec_path],
+                          kind=build.kind)
         summary["startup_ms"] = [_r(st["startup_ms"][k], 0) for k in ("median", "p10", "p90")]
     skipped = [w for w in workloads if workloads_mod.missing_tool(w)]
     todo = [w for w in workloads if w not in skipped]

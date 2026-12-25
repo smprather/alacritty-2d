@@ -10,5 +10,21 @@
     "candidate": {
         "exec": "/work/build-out/el8/root/bin/xfce4-terminal",
         "env": {}
+    },
+    "xfce-ubuntu": {
+        "exec": "/usr/bin/xfce4-terminal",
+        "env": {}
+    },
+    "alacritty-gl": {
+        "kind": "alacritty",
+        "exec": "${XTRP_ALACRITTY:-/home/claude/work/vtacritty/target/release/alacritty}",
+        "env": {"LIBGL_ALWAYS_SOFTWARE": "1", "WINIT_X11_SCALE_FACTOR": "1"}
+    },
+    "alacritty-cpu": {
+        "kind": "alacritty",
+        "exec": "${XTRP_ALACRITTY:-/home/claude/work/vtacritty/target/release/alacritty}",
+        "env": {"LIBGL_ALWAYS_SOFTWARE": "1", "WINIT_X11_SCALE_FACTOR": "1"},
+        "config": "[debug]\nrenderer = \"cpu\"\n",
+        "reject_log": ["Using OpenGL"]
     }
 }

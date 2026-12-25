@@ -1,6 +1,8 @@
-"""Launch an xfce4-terminal build on a test display with pinned settings.
+"""Launch a terminal build (xfce4-terminal or Alacritty) on a test display with pinned settings.
 
-Settings are written twice from bench/conf/terminalrc.in: as terminalrc
+Alacritty gets conf/alacritty.toml.in, filled from the same values, and starts with --config-file.
+
+xfce4-terminal settings are written twice from bench/conf/terminalrc.in: as terminalrc
 (read by 1.0.4) and as an xfconf channel file (read by 1.1+, e.g. the
 host's 1.2.0). The terminal runs under its own dbus-run-session so xfconfd
 starts against the per-run HOME and nothing reaches a desktop session bus;
@@ -9,6 +11,7 @@ dead bus address instead, so GLib never autolaunches a daemon.
 """
 
 import fcntl
+import hashlib
 import itertools
 import os
 import re
@@ -32,6 +35,16 @@ FONTS = {"caskaydia": "CaskaydiaCove Nerd Font Mono 12", "dejavu": "DejaVu Sans 
 # conf/ sits next to the xtrp package both in the repo (bench/) and in the live bundle.
 _BENCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RC_TEMPLATE = os.path.join(_BENCH, "conf", "terminalrc.in")
+ALACRITTY_TEMPLATE = os.path.join(_BENCH, "conf", "alacritty.toml.in")
+# Pixels added to Alacritty's cell so it matches VTE's at 96 dpi. Alacritty rounds the font's
+# advance down, VTE rounds up: DejaVu Sans Mono 12 is 9x19 there and 10x19 in VTE.
+# Caskaydia is unmeasured.
+_ALACRITTY_OFFSET = {"dejavu": (1, 0), "caskaydia": (0, 0)}
+_ANSI = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+# A config Alacritty cannot use is only logged, and it carries on with defaults: fail instead.
+_ALACRITTY_BAD_CONFIG = ("Config error", "Unused config key", "Unable to load config", "Unable to import config")
+_ALACRITTY_LOG = {"renderer": re.compile(r"Running on (?!X11|Wayland)(.+)"),
+                  "text_renderer": re.compile(r"Using (.*renderer)")}
 _counter = itertools.count(1)
 
 
@@ -108,6 +121,161 @@ def render_settings(font, extra=None):
     return rc, xml
 
 
+def _rc_values():
+    with open(RC_TEMPLATE) as f:
+        return dict(line.strip().split("=", 1) for line in f if "=" in line)
+
+
+def _hex(colour):
+    """"#rrggbb" from terminalrc's "rgb(r,g,b)" or "#rrggbb"."""
+    m = re.match(r"rgb\((\d+),(\d+),(\d+)\)$", colour)
+    return "#%02x%02x%02x" % tuple(int(n) for n in m.groups()) if m else colour
+
+
+def render_alacritty(font, size):
+    """The pinned Alacritty TOML for FONTS[font] and SIZES[size]."""
+    rc = _rc_values()
+    family, points = FONTS[font].rsplit(" ", 1)
+    palette = [_hex(c) for c in rc["ColorPalette"].split(";")]
+    columns, lines = SIZES["small"].split("x")
+    values = {"COLUMNS": columns, "LINES": lines, "SIZE": points, "FAMILY": family,
+              "STARTUP_MODE": "Maximized" if size == "large" else "Windowed",
+              "OFFSET_X": _ALACRITTY_OFFSET[font][0], "OFFSET_Y": _ALACRITTY_OFFSET[font][1],
+              "HISTORY": rc["ScrollingLines"], "FOREGROUND": _hex(rc["ColorForeground"]),
+              "BACKGROUND": _hex(rc["ColorBackground"])}
+    for name, start in (("NORMAL", 0), ("BRIGHT", 8)):
+        values[name] = "\n".join('%s = "%s"' % kv for kv in zip(_ANSI, palette[start:start + 8]))
+    with open(ALACRITTY_TEMPLATE) as f:
+        text = f.read()
+    return re.sub(r"@([A-Z_]+)@", lambda m: str(values[m.group(1)]), text)
+
+
+_identities = {}
+
+
+def _identity(path):
+    """sha1 of the binary at `path`: tells one rebuild from the next when the version does not."""
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime, st.st_size)
+        if key not in _identities:
+            digest = hashlib.sha1()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            _identities[key] = digest.hexdigest()
+    except OSError:
+        return None
+    return _identities[key]
+
+
+def version(path, env):
+    """The first line `path --version` prints, or None."""
+    try:
+        r = subprocess.run([path, "--version"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = r.stdout.strip().splitlines()
+    return lines[0] if lines else None
+
+
+class _Xfce(object):
+    comm = "xfce4-termina"                   # /proc comm is cut to 15 bytes
+
+    @staticmethod
+    def startup_args(title):
+        """Arguments after the executable to open a window titled `title` running what follows."""
+        return ["--disable-server", "--title", title, "-x"]
+
+    def prepare(self, term):
+        """Write the settings; return (argv after the executable, without the command; extra env)."""
+        rc, xml = render_settings(term.font, term.settings)
+        cfg = os.path.join(term.workdir, "home", ".config", "xfce4")
+        for sub, name, text in (("terminal", "terminalrc", rc),
+                                (os.path.join("xfconf", "xfce-perchannel-xml"), "xfce4-terminal.xml", xml)):
+            os.makedirs(os.path.join(cfg, sub), exist_ok=True)
+            with open(os.path.join(cfg, sub, name), "w") as f:
+                f.write(text)
+        return (["--disable-server"] + _SIZE_ARGS[term.size]
+                + ["--title", term.title, "--hide-menubar", "--hide-toolbar", "-x"]), {}
+
+    def await_filled(self, term):
+        return None
+
+    def check_log(self, term, log):
+        return None
+
+    def details(self, term, log):
+        from xtrp import live           # live imports the runner, which imports this module
+        libs = live.lib_versions(term.pid)
+        return {"vte": libs.get("vte"), "gtk": libs.get("gtk")}
+
+
+class _Alacritty(object):
+    comm = "alacritty"
+
+    @staticmethod
+    def startup_args(title):
+        return ["--title", title, "-e"]
+
+    def prepare(self, term):
+        if term.settings:
+            raise ValueError("settings are terminalrc keys; give an Alacritty build \"config\" instead")
+        cfg = os.path.join(term.workdir, "home", ".config", "alacritty")
+        os.makedirs(cfg, exist_ok=True)
+        files = [("pinned.toml", render_alacritty(term.font, term.size))]
+        if term.build.config:
+            files.append(("build.toml", term.build.config))
+        # Imports rather than appended text: a later file overrides an earlier one, table by table.
+        imports = ", ".join('"%s"' % os.path.join(cfg, name) for name, _ in files)
+        main = "[general]\nimport = [%s]\nlive_config_reload = false\nipc_socket = false\n" % imports
+        for name, text in files + [("alacritty.toml", main)]:
+            with open(os.path.join(cfg, name), "w") as f:
+                f.write(text)
+        # TMPDIR: Alacritty puts its own log file there, and leaves it behind when signalled.
+        return (["--config-file", os.path.join(cfg, "alacritty.toml"), "-v", "--class", "xtrp-alacritty",
+                 "--title", term.title, "-e"]), {"TMPDIR": term.workdir}
+
+    def await_filled(self, term, timeout_s=5.0):
+        """Alacritty can lose a resize that arrives while it is starting: the window fills the screen
+        and the grid stays 120x40. Resize again until the pty has grown; fail if it never does."""
+        start = tuple(int(n) for n in SIZES["small"].split("x"))
+        xdotool = platform.tool("xdotool") or "xdotool"
+        deadline = time.monotonic() + timeout_s
+        cells, since = None, time.monotonic()
+        while time.monotonic() < deadline:
+            cells = term.cells()
+            if cells and cells[0] > start[0] and cells[1] > start[1]:
+                return
+            if time.monotonic() - since > 0.3:
+                # A resize to the size the window already has tells it nothing: shrink, then fill.
+                g = xlat.geometry(term.xlat_display, term.window)
+                subprocess.run([xdotool, "windowsize", str(term.window), str(g["root_width"] - 1),
+                                str(g["root_height"] - 1)], env=platform.helper_env(term.xlat_display),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                time.sleep(0.05)
+                xlat.fill_screen(term.xlat_display, term.window)
+                since = time.monotonic()
+            time.sleep(0.02)
+        term._fail("the terminal's grid did not follow its window: %s cells" % (cells,), term._log_path)
+
+    def check_log(self, term, log):
+        """Why this run would not measure what the build says it does, or None."""
+        for bad in _ALACRITTY_BAD_CONFIG + term.build.reject_log:
+            for line in log.splitlines():
+                if bad in line:
+                    return "build %s: Alacritty logged: %s" % (term.build.name, line.strip()[-300:])
+        return None
+
+    def details(self, term, log):
+        found = {key: rx.search(log) for key, rx in _ALACRITTY_LOG.items()}
+        return {key: m.group(1).strip() if m else None for key, m in found.items()}
+
+
+KINDS = {"xfce4-terminal": _Xfce(), "alacritty": _Alacritty()}
+
+
 def proc_stat(pid):
     """(ppid, starttime, comm) from /proc/<pid>/stat, or None if gone."""
     try:
@@ -148,12 +316,12 @@ def _signal_if_same(pid, starttime, sig):
 
 
 class Terminal(object):
-    """One xfce4-terminal window on `display`. Context manager."""
+    """One terminal window of `build` on `display`. Context manager."""
 
     def __init__(self, build, display, size, font, command, workdir, env=None, xlat_display=None, settings=None):
         """`xlat_display` is where the window is looked for (default `display`); the runner passes
         the real server when the terminal itself connects through the X11 proxy. `settings` adds
-        terminalrc keys to the pinned set (see render_settings)."""
+        terminalrc keys to the pinned set (see render_settings; xfce4-terminal only)."""
         if size not in SIZES:
             raise ValueError("unknown size %r" % size)
         if font not in FONTS:
@@ -166,30 +334,21 @@ class Terminal(object):
         self._proc = None
         self._env = {}
 
-    def _write_settings(self):
-        rc, xml = render_settings(self.font, self.settings)
-        cfg = os.path.join(self.workdir, "home", ".config", "xfce4")
-        for sub, name, text in (("terminal", "terminalrc", rc),
-                                (os.path.join("xfconf", "xfce-perchannel-xml"), "xfce4-terminal.xml", xml)):
-            os.makedirs(os.path.join(cfg, sub), exist_ok=True)
-            with open(os.path.join(cfg, sub, name), "w") as f:
-                f.write(text)
-
     def _find_pid(self, timeout_s=2.0):
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             # The launched process itself when started directly (no dbus-run-session), else a child.
             for pid, _ in [(self._proc.pid, None)] + descendants(self._proc.pid):
                 st = proc_stat(pid)
-                if st and st[2].startswith("xfce4-termina"):
+                if st and st[2].startswith(KINDS[self.build.kind].comm):
                     return pid
             time.sleep(0.02)
         return None
 
     def start(self, timeout_s=15):
         self.title = "xtrp-%d-%d" % (os.getpid(), next(_counter))
-        self._write_settings()
-        extra = dict(self.build.env)
+        args, extra = KINDS[self.build.kind].prepare(self)
+        extra.update(self.build.env)
         extra.update(self.env)
         env = platform.child_env(self.display, self.workdir, extra)
         self._env = env
@@ -199,10 +358,8 @@ class Terminal(object):
         else:
             prefix = []
             env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
-        argv = (prefix + [self.build.exec_path, "--disable-server"]
-                + _SIZE_ARGS[self.size] + ["--title", self.title,
-                 "--hide-menubar", "--hide-toolbar", "-x"] + self.command)
-        log_path = os.path.join(self.workdir, "%s.log" % self.title)
+        argv = prefix + [self.build.exec_path] + args + self.command
+        log_path = self._log_path = os.path.join(self.workdir, "%s.log" % self.title)
         t0 = time.monotonic()
         self._proc = spawn(argv, env, log_path)
         try:
@@ -226,10 +383,29 @@ class Terminal(object):
         self.startup_ms = (t_win - t0) * 1000.0
         self.pid = self._find_pid()
         if self.pid is None:
-            self._fail("window mapped but no xfce4-terminal process found", log_path)
+            self._fail("window mapped but no %s process found" % self.build.kind, log_path)
+        why = KINDS[self.build.kind].check_log(self, self._log())
+        if why:
+            self._fail(why, log_path)
         if self.size == "large" and xlat.info(self.xlat_display)["wm_name"] is None:
             xlat.fill_screen(self.xlat_display, self.window)
+            KINDS[self.build.kind].await_filled(self)
         return self
+
+    def _log(self):
+        try:
+            with open(self._log_path, "rb") as f:
+                return _ESCAPES.sub("", f.read().decode("utf-8", "replace"))
+        except OSError:
+            return ""
+
+    def info(self):
+        """What is running, for the run record: kind, version, binary sha1, and per kind the VTE and
+        GTK libraries or the GL renderer. Call while the terminal is up."""
+        out = {"kind": self.build.kind, "version": version(self.build.exec_path, self._env),
+               "sha1": _identity(self.build.exec_path)}
+        out.update(KINDS[self.build.kind].details(self, self._log()))
+        return out
 
     def _fail(self, why, log_path, probe=False):
         """Raise TerminalStartError: `why`, then (with `probe`) what the command prints when run on its
@@ -285,8 +461,15 @@ class Terminal(object):
         if self._proc is None:
             return
         kids = self.descendants()
+        stat = proc_stat(self.pid) if self.pid else None
         stop_group(self._proc)
         self._proc = None
+        # Only the leader (dbus-run-session) was waited for. A terminal SIGKILLed with its group can
+        # take a moment to go, and the next run must not share the CPU or the screen with it.
+        gone_by = time.monotonic() + 5.0
+        while stat and time.monotonic() < gone_by and (proc_stat(self.pid) or (0, None))[1] == stat[1] \
+                and _zombie_free(self.pid):
+            time.sleep(0.01)
         # The terminal's children run in their own session (pty); SIGHUP normally ends them.
         # Backstop: signal any that survive, matched by start time so a recycled pid is never hit.
         deadline = time.monotonic() + 2.0
