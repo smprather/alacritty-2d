@@ -119,6 +119,7 @@ where
 
         loop {
             // Read from the PTY.
+            let mut drained = false;
             match self.pty.reader().read(&mut buf[unprocessed..]) {
                 // This is received on Windows/macOS when no more data is readable from the PTY.
                 Ok(0) if unprocessed == 0 => break,
@@ -129,6 +130,7 @@ where
                         if unprocessed == 0 {
                             break;
                         }
+                        drained = true;
                     },
                     _ => return Err(err),
                 },
@@ -138,8 +140,11 @@ where
             let terminal = match &mut terminal {
                 Some(terminal) => terminal,
                 None => terminal.insert(match self.terminal.try_lock_unfair() {
-                    // Force block if we are at the buffer size limit.
-                    None if unprocessed >= READ_BUFFER_SIZE => self.terminal.lock_unfair(),
+                    // Force block if we are at the buffer size limit, or if there is nothing to
+                    // read in the meantime.
+                    None if drained || unprocessed >= READ_BUFFER_SIZE => {
+                        self.terminal.lock_unfair()
+                    },
                     None => continue,
                     Some(terminal) => terminal,
                 }),

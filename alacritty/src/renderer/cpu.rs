@@ -38,7 +38,23 @@ const BULK_FRAMES: u32 = 3;
 /// Part of the window which makes a frame count for that: one in this many pixels.
 const BULK_PART: i64 = 20;
 /// Large frames further apart than this aren't a stream of output.
-const BULK_GAP: Duration = Duration::from_millis(100);
+const BULK_GAP: Duration = Duration::from_millis(250);
+/// Time between bulk frames. Nobody reads 60 frames a second of it, but the X server and a remote
+/// desktop have to process each one.
+const MIN_BULK_INTERVAL: Duration = Duration::from_millis(33);
+const MAX_BULK_INTERVAL: Duration = Duration::from_millis(100);
+/// Share of the X server's time which bulk frames may take: one part in this many.
+const BULK_SERVER_SHARE: u32 = 4;
+
+/// Measures how long a frame keeps the X server busy.
+///
+/// A VNC server encodes a frame after it has answered the frame's marker, and answers nothing
+/// while it does. So a second marker is sent once the first is back, and timed.
+#[derive(Clone, Copy)]
+enum Probe {
+    Frame(Instant),
+    After(Instant),
+}
 
 /// CPU drawing state of one window.
 pub struct CpuRenderer {
@@ -67,6 +83,10 @@ pub struct CpuRenderer {
     /// Large frames drawn in a row, and when the last one was.
     large_frames: u32,
     last_large_frame: Option<Instant>,
+
+    probe: Option<Probe>,
+    /// How long recent bulk frames kept the server busy.
+    server_time: Duration,
 }
 
 /// Everything besides cells which changes the pixels of a frame.
@@ -266,6 +286,8 @@ impl CpuRenderer {
             shown: Vec::new(),
             large_frames: 0,
             last_large_frame: None,
+            probe: None,
+            server_time: Duration::ZERO,
         };
 
         if !renderer.set_font(font, scale_factor) {
@@ -411,9 +433,34 @@ impl CpuRenderer {
         self.canvas.as_mut().is_none_or(|canvas| canvas.frames_pending() < MAX_FRAMES_PENDING)
     }
 
-    /// Whether output keeps changing much of the window, so that fewer frames would do.
-    pub fn is_bulk(&self) -> bool {
-        self.large_frames >= BULK_FRAMES
+    /// The least time between frames while output keeps changing much of the window.
+    pub fn bulk_interval(&self) -> Option<Duration> {
+        (self.large_frames >= BULK_FRAMES).then(|| {
+            (self.server_time * BULK_SERVER_SHARE).clamp(MIN_BULK_INTERVAL, MAX_BULK_INTERVAL)
+        })
+    }
+
+    fn start_probe(&mut self) {
+        // The server is still busy with an earlier frame, which is a measurement too.
+        if let Some(Probe::Frame(at) | Probe::After(at)) = self.probe {
+            self.server_time = self.server_time.max(at.elapsed());
+        }
+        self.probe = (self.large_frames > 0).then(|| Probe::Frame(Instant::now()));
+    }
+
+    fn advance_probe(&mut self) {
+        let Some(canvas) = &mut self.canvas else { return };
+        if canvas.frames_pending() > 0 {
+            return;
+        }
+        self.probe = match self.probe {
+            Some(Probe::Frame(at)) => canvas.mark_frame().is_ok().then_some(Probe::After(at)),
+            Some(Probe::After(at)) => {
+                self.server_time = (self.server_time * 3 + at.elapsed()) / 4;
+                None
+            },
+            None => None,
+        };
     }
 
     fn count_large_frame(&mut self, sent: i64, window: i64) {
@@ -432,6 +479,8 @@ impl CpuRenderer {
     /// Returns whether this has to be called again soon: the window's event loop
     /// can't know when something arrives on the canvas's connection.
     pub fn service(&mut self) -> bool {
+        self.advance_probe();
+
         let Some(canvas) = &mut self.canvas else { return false };
 
         // Order matters: once a frame is done, its exposures have all arrived.
@@ -615,6 +664,7 @@ impl CpuRenderer {
 
         let sent: i64 = present.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum();
         self.count_large_frame(sent, i64::from(width) * i64::from(height));
+        self.start_probe();
 
         if log_enabled!(Level::Trace) {
             trace!(

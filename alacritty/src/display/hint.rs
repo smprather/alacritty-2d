@@ -375,7 +375,20 @@ fn regex_match_at<T>(
     regex: &mut RegexSearch,
     post_processing: bool,
 ) -> Option<Match> {
-    let regex_match = visible_regex_match_iter(term, regex).find(|rm| rm.contains(&point))?;
+    // Matches never cross a line break, so there is no need to search the whole viewport. This
+    // runs for every frame while the mouse is over the window.
+    let viewport_start = Line(-(term.grid().display_offset() as i32));
+    let viewport_end = viewport_start + term.bottommost_line();
+    if point.line < viewport_start || point.line > viewport_end {
+        return None;
+    }
+    let mut start = term.line_search_left(point);
+    let mut end = term.line_search_right(point);
+    start.line = start.line.max(viewport_start - MAX_SEARCH_LINES);
+    end.line = end.line.min(viewport_end + MAX_SEARCH_LINES);
+
+    let regex_match = RegexIter::new(start, end, Direction::Right, term, regex)
+        .find(|rm| rm.contains(&point))?;
 
     // Apply post-processing and search for sub-matches if necessary.
     if post_processing {
@@ -591,10 +604,36 @@ impl<T> Iterator for HintPostProcessor<'_, T> {
 #[cfg(test)]
 mod tests {
     use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::term::cell::Flags;
     use alacritty_terminal::term::test::mock_term;
     use alacritty_terminal::vte::ansi::Handler;
 
     use super::*;
+
+    /// Searching the line below the mouse has to find what searching the viewport does.
+    #[test]
+    fn match_at_point_equals_viewport_search() {
+        let mut term = mock_term(
+            "see https://a.org/x and http://b.org\nftp://wrapped\r\n\
+             /path/that/goes/on http://c.org/日本\nno link here\nhttps://last.org",
+        );
+        // A line which wraps in the middle of a link.
+        let last = term.last_column();
+        term.grid_mut()[Line(1)][last].flags.insert(Flags::WRAPLINE);
+
+        for pattern in ["(https|http|ftp)://[^ ]+", "[a-z]+", "n.*e", " +"] {
+            let mut regex = RegexSearch::new(pattern).unwrap();
+            for line in 0..term.screen_lines() as i32 {
+                for column in 0..term.columns() {
+                    let point = Point::new(Line(line), Column(column));
+                    let expected =
+                        visible_regex_match_iter(&term, &mut regex).find(|rm| rm.contains(&point));
+                    let found = regex_match_at(&term, point, &mut regex, false);
+                    assert_eq!(found, expected, "{pattern} at {point:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn hint_label_generation() {
