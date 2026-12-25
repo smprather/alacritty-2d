@@ -457,6 +457,15 @@ impl ApplicationHandler<Event> for Processor {
                     }
                 }
             },
+            (EventType::Canvas, Some(window_id)) => {
+                if let Some(window_context) = self.windows.get_mut(window_id) {
+                    let ready = window_context.display.service_canvas(&mut self.scheduler);
+                    // Draw the frame which was put off while the server was behind.
+                    if ready && window_context.dirty && window_context.display.window.has_frame {
+                        window_context.display.window.request_redraw();
+                    }
+                }
+            },
             (payload, Some(window_id)) => {
                 if let Some(window_context) = self.windows.get_mut(window_id) {
                     window_context.handle_event(
@@ -565,6 +574,8 @@ pub enum EventType {
     #[cfg(unix)]
     Shutdown,
     Frame,
+    /// Time to look at the CPU renderer's X connection.
+    Canvas,
 }
 
 impl From<TerminalEvent> for EventType {
@@ -1942,7 +1953,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 EventType::Message(_)
                 | EventType::ConfigReload(_)
                 | EventType::CreateWindow(_)
-                | EventType::Frame => (),
+                | EventType::Frame
+                | EventType::Canvas => (),
             },
             WinitEvent::WindowEvent { event, .. } => {
                 match event {

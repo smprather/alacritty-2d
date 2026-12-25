@@ -395,6 +395,12 @@ impl WindowContext {
             return;
         }
 
+        // Stay dirty while the X server is behind, instead of piling up frames.
+        if !self.display.frame_ready(scheduler) {
+            self.dirty = true;
+            return;
+        }
+
         self.dirty = false;
 
         // Force the display to process any pending display update.

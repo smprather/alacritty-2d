@@ -110,7 +110,7 @@ impl Backend {
             },
             Backend::Cpu(cpu) => {
                 let cells: Vec<_> = renderer::string_cells(point, fg, bg, string_chars).collect();
-                cpu.draw_overlay(size_info, &cells);
+                cpu.draw_overlay(cells);
             },
         }
     }
@@ -123,7 +123,7 @@ impl Backend {
     ) {
         match self {
             Backend::Gl(gl) => gl.renderer.draw_rects(size_info, metrics, rects),
-            Backend::Cpu(cpu) => cpu.draw_rects(&rects),
+            Backend::Cpu(cpu) => cpu.draw_rects(rects),
         }
     }
 }

@@ -77,6 +77,11 @@ const BACKWARD_SEARCH_LABEL: &str = "Backward Search: ";
 /// The character used to shorten the visible text like uri preview or search regex.
 const SHORTENER: char = '…';
 
+/// How soon to first look at the CPU renderer's connection after a frame, and the longest wait
+/// while the server stays behind.
+const CANVAS_DELAY: Duration = Duration::from_millis(2);
+const MAX_CANVAS_DELAY: Duration = Duration::from_millis(100);
+
 /// Color which is used to highlight damaged rects when debugging.
 const DAMAGE_RECT_COLOR: Rgb = Rgb::new(255, 0, 255);
 
@@ -391,6 +396,9 @@ pub struct Display {
 
     backend: ManuallyDrop<Backend>,
 
+    /// Current delay between looks at the CPU renderer's connection.
+    canvas_delay: Duration,
+
     meter: Meter,
 }
 
@@ -560,6 +568,7 @@ impl Display {
             cursor_hidden: Default::default(),
             meter: Default::default(),
             ime: Default::default(),
+            canvas_delay: CANVAS_DELAY,
         })
     }
 
@@ -655,7 +664,7 @@ impl Display {
     /// Show the frame which was just drawn.
     fn present(&mut self) {
         if let Backend::Cpu(cpu) = &mut *self.backend {
-            cpu.present(&self.size_info, self.damage_tracker.frame());
+            cpu.present();
             return;
         }
 
@@ -796,8 +805,13 @@ impl Display {
 
                 gl.renderer.resize(&self.size_info);
             },
-            // Padding, cell size or cursor thickness changed, so nothing on screen is valid.
-            Backend::Cpu(cpu) => cpu.invalidate(),
+            // Padding or cell size changed, so nothing on screen is valid. A new cursor
+            // style doesn't matter, the cursor's line is compared like any other.
+            Backend::Cpu(cpu) => {
+                if renderer_update.resize {
+                    cpu.invalidate();
+                }
+            },
         }
 
         info!("Padding: {} x {}", self.size_info.padding_x(), self.size_info.padding_y());
@@ -927,15 +941,9 @@ impl Display {
                 Backend::Cpu(cpu) => {
                     let cells: Vec<_> = cells.collect();
 
-                    // Damage highlights of the last frame must be erased.
-                    if damage_tracker.debug {
-                        cpu.invalidate();
-                    }
-
                     cpu.draw_grid(
                         &size_info,
-                        damage_tracker.frame(),
-                        &cells,
+                        cells,
                         background_color,
                         config.window_opacity(),
                     );
@@ -1086,6 +1094,7 @@ impl Display {
 
         // Clearing debug highlights from the previous frame requires full redraw.
         self.present();
+        self.watch_canvas(scheduler);
 
         // XXX: Request the new frame after swapping buffers, so the
         // time to finish OpenGL operations is accounted for in the timeout.
@@ -1462,6 +1471,51 @@ impl Display {
                 *hint = None;
             }
         }
+    }
+
+    /// Whether a frame may be drawn now. If not, an [`EventType::Canvas`] will follow.
+    pub fn frame_ready(&mut self, scheduler: &mut Scheduler) -> bool {
+        let Backend::Cpu(cpu) = &mut *self.backend else { return true };
+
+        let ready = cpu.ready();
+        if !ready && !scheduler.scheduled(TimerId::new(Topic::Canvas, self.window.id())) {
+            self.schedule_canvas(scheduler);
+        }
+
+        ready
+    }
+
+    /// Handle what arrived on the CPU renderer's connection, returning whether a frame may be
+    /// drawn.
+    pub fn service_canvas(&mut self, scheduler: &mut Scheduler) -> bool {
+        let Backend::Cpu(cpu) = &mut *self.backend else { return true };
+
+        let busy = cpu.service();
+        let ready = cpu.ready();
+        if busy {
+            // Back off, so a stalled server isn't polled busily.
+            self.canvas_delay = cmp::min(self.canvas_delay * 2, MAX_CANVAS_DELAY);
+            self.schedule_canvas(scheduler);
+        }
+
+        ready
+    }
+
+    /// Look at the CPU renderer's connection soon after a frame.
+    fn watch_canvas(&mut self, scheduler: &mut Scheduler) {
+        if matches!(*self.backend, Backend::Cpu(_)) {
+            self.canvas_delay = CANVAS_DELAY;
+            self.schedule_canvas(scheduler);
+        }
+    }
+
+    fn schedule_canvas(&mut self, scheduler: &mut Scheduler) {
+        let window_id = self.window.id();
+        let timer_id = TimerId::new(Topic::Canvas, window_id);
+        let event = Event::new(EventType::Canvas, window_id);
+
+        scheduler.unschedule(timer_id);
+        scheduler.schedule(event, self.canvas_delay, false, timer_id);
     }
 
     /// Request a new frame for a window on Wayland.
