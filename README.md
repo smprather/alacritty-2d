@@ -6,8 +6,8 @@
 >
 > Status: work in progress, but the CPU renderer draws, scrolls by copying (tmux panes included)
 > and repaints only the cells that changed. Configuration can also be written in Lua: see [`docs/lua.md`](docs/lua.md).
-> A RHEL 8 build is prepared in [`packaging/el8`](packaging/el8/README.md) but its container build has not
-> been run yet. Benchmarks: [`docs/bench`](docs/bench). Design: [`vtedraw/CONTRACT.md`](vtedraw/CONTRACT.md).
+> It builds for and runs on RHEL 8: see [`packaging/el8`](packaging/el8/README.md). It also starts on X
+> servers without XInput 2, as NX servers can be. Benchmarks: [`docs/bench`](docs/bench). Design: [`vtedraw/CONTRACT.md`](vtedraw/CONTRACT.md).
 >
 > `vtedraw/vte/` holds unmodified files from VTE 0.84.2 (LGPL-3.0-or-later; see the `COPYING`
 > files there). Everything else keeps Alacritty's Apache-2.0/MIT terms. Report bugs in this
