@@ -4,8 +4,8 @@
 > Cairo/Pango drawing code, for machines without a GPU that are used through remote desktops
 > (TigerVNC, NoMachine). It uses no OpenGL when `[debug] renderer = "cpu"` is set.
 >
-> Status: work in progress, but the CPU renderer draws. Scrolling still repaints the whole
-> window. Configuration can also be written in Lua: see [`docs/lua.md`](docs/lua.md). Design: [`vtedraw/CONTRACT.md`](vtedraw/CONTRACT.md).
+> Status: work in progress, but the CPU renderer draws, scrolls by copying (tmux panes included)
+> and repaints only the cells that changed. Configuration can also be written in Lua: see [`docs/lua.md`](docs/lua.md). Design: [`vtedraw/CONTRACT.md`](vtedraw/CONTRACT.md).
 >
 > `vtedraw/vte/` holds unmodified files from VTE 0.84.2 (LGPL-3.0-or-later; see the `COPYING`
 > files there). Everything else keeps Alacritty's Apache-2.0/MIT terms. Report bugs in this
