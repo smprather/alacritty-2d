@@ -27,7 +27,10 @@ pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
 
 /// Longest time to stop reading for, while a full-screen program is ahead of the frames.
-const MAX_HOLD: Duration = Duration::from_millis(120);
+///
+/// Bulk frames can be further apart than this, but programs which don't skip screens, like an
+/// editor running a script, would be slowed down by waiting for them.
+const MAX_HOLD: Duration = Duration::from_millis(40);
 
 /// How often to check whether the frame was drawn.
 const HOLD_CHECK: Duration = Duration::from_millis(3);
