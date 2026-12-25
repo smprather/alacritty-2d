@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Vendor the drawing files of a VTE source tree into vtedraw/vte/.
+
+The files are copied byte for byte, so an optimised VTE of the same layout can
+replace the stock one by running this again.
+"""
+
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+try:
+    import rich_click as click
+except ImportError:  # prettier help only; plain click behaves the same
+    import click
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+# Starting points. Headers they include are followed automatically, so a VTE
+# that grows new headers needs no change here.
+ROOTS = [
+    "drawing-context.cc", "drawing-context.hh",
+    "drawing-cairo.cc", "drawing-cairo.hh",
+    "fonts-pangocairo.cc", "fonts-pangocairo.hh",
+    "minifont.cc", "minifont.hh", "box-drawing.hh",
+    "vteunistr.cc", "vteunistr.h",
+]
+
+# Stood in for by vtedraw/shim/. bidi.hh would drag in the whole ring buffer.
+SHIMMED = {"config.h", "bidi.hh"}
+
+INCLUDE = re.compile(rb'^[ \t]*#[ \t]*include[ \t]+"([^"]+)"', re.M)
+
+
+def closure(src, roots):
+    """The roots plus every local header they reach."""
+    todo, found = list(roots), []
+    while todo:
+        name = todo.pop(0)
+        if name in found or name in SHIMMED:
+            continue
+        path = src / name
+        if not path.is_file():
+            # Generated files are included the same way and made below.
+            if name.endswith(".inc"):
+                continue
+            raise click.ClickException("missing source file: {}".format(path))
+        found.append(name)
+        todo.extend(m.decode() for m in INCLUDE.findall(path.read_bytes()))
+    return sorted(found)
+
+
+def git(tree, *args):
+    try:
+        out = subprocess.run(["git", "-C", str(tree)] + list(args),
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+    return out.stdout.decode().strip()
+
+
+def version_string(tree):
+    text = (tree / "meson.build").read_text(encoding="utf-8")
+    match = re.search(r"project\((?:.|\n)*?\bversion\s*:\s*'([^']+)'", text)
+    if not match:
+        raise click.ClickException("no project version in meson.build")
+    version = match.group(1)
+    commit = git(tree, "rev-parse", "HEAD")
+    if commit:
+        dirty = git(tree, "status", "--porcelain", "--", ".")
+        version += " (git {}{})".format(commit[:12], ", modified" if dirty else "")
+    return version
+
+
+def make_coverage(tree, out, cxx):
+    """What meson does for the GTK3 minifont-coverage-gtk3.inc."""
+    src = tree / "src"
+    preprocessed = subprocess.run(
+        [cxx, "-E", "-fdirectives-only", "-x", "c++", "-std=gnu++23",
+         "-DMINIFONT_COVERAGE", "-DVTE_GTK=3",
+         "-I", str(HERE / "shim"), str(src / "minifont.cc")],
+        stdout=subprocess.PIPE, check=True).stdout
+    tmp = out / "minifont.ii"
+    tmp.write_bytes(preprocessed)
+    try:
+        subprocess.run(
+            [sys.executable, "-I", str(src / "minifont-coverage.py"),
+             "--output", str(out / "minifont-coverage-gtk3.inc"), str(tmp)],
+            check=True)
+    finally:
+        tmp.unlink()
+
+
+@click.command()
+@click.argument("vte_tree", type=click.Path(exists=True, file_okay=False))
+@click.option("--out", type=click.Path(file_okay=False), default=str(HERE / "vte"),
+              show_default="vtedraw/vte", help="Destination directory.")
+@click.option("--extra", multiple=True, metavar="FILE",
+              help="Another file from src/ to vendor, e.g. a new .cc.")
+@click.option("--cxx", default=lambda: os.environ.get("CXX", "g++"),
+              show_default="$CXX or g++", help="Compiler used to preprocess.")
+def main(vte_tree, out, extra, cxx):
+    """Vendor the drawing code of the VTE source tree VTE_TREE."""
+    tree = pathlib.Path(vte_tree).resolve()
+    out = pathlib.Path(out).resolve()
+    names = closure(tree / "src", ROOTS + list(extra))
+    version = version_string(tree)
+
+    # Only ever empty a directory that an earlier run made.
+    if out.exists() and any(out.iterdir()):
+        if not (out / "VERSION").is_file():
+            raise click.ClickException(
+                "{} is not empty and has no VERSION file".format(out))
+        for old in out.iterdir():
+            old.unlink()
+    out.mkdir(parents=True, exist_ok=True)
+
+    for name in names:
+        shutil.copyfile(str(tree / "src" / name), str(out / name))
+    licences = sorted(tree.glob("COPYING*"))
+    for licence in licences:
+        shutil.copyfile(str(licence), str(out / licence.name))
+    make_coverage(tree, out, cxx)
+    (out / "VERSION").write_text(version + "\n", encoding="utf-8")
+
+    click.echo("VTE {}: {} sources, {} licence files -> {}".format(
+        version, len(names), len(licences), out))
+
+
+if __name__ == "__main__":
+    main()
