@@ -99,6 +99,37 @@ mod ffi {
     }
 }
 
+/// The surface behind [`Context::begin_offscreen`].
+struct Offscreen {
+    cr: *mut cairo_t,
+    size: (i32, i32),
+}
+
+impl Offscreen {
+    fn new(like: *mut cairo_t, width: i32, height: i32) -> Option<Self> {
+        // SAFETY: `like` is live; the surface's reference passes to the new context.
+        unsafe {
+            let surface = cairo_sys::cairo_surface_create_similar(
+                cairo_sys::cairo_get_target(like),
+                cairo_sys::CONTENT_COLOR_ALPHA,
+                width,
+                height,
+            );
+            let cr = cairo_sys::cairo_create(surface);
+            cairo_sys::cairo_surface_destroy(surface);
+            let offscreen = Self { cr, size: (width, height) };
+            (cairo_sys::cairo_status(cr) == cairo_sys::STATUS_SUCCESS).then_some(offscreen)
+        }
+    }
+}
+
+impl Drop for Offscreen {
+    fn drop(&mut self) {
+        // SAFETY: we own the context.
+        unsafe { cairo_sys::cairo_destroy(self.cr) }
+    }
+}
+
 /// 16 bits per channel, not premultiplied.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,8 +234,9 @@ pub fn vte_version() -> &'static str {
 /// A drawing context. Neither `Send` nor `Sync`.
 pub struct Context {
     raw: NonNull<ffi::VtdContext>,
-    /// The target, for the group calls which the C interface doesn't have.
+    /// The target, for the offscreen calls which the C interface doesn't have.
     target: *mut cairo_t,
+    offscreen: Option<Offscreen>,
     /// Reused between calls to avoid an allocation per run.
     cells: Vec<ffi::VtdCell>,
     _not_send: PhantomData<*mut ()>,
@@ -215,7 +247,7 @@ impl Context {
         // SAFETY: no preconditions.
         let raw = NonNull::new(unsafe { ffi::vtd_context_new() })?;
         let target = std::ptr::null_mut();
-        Some(Self { raw, target, cells: Vec::new(), _not_send: PhantomData })
+        Some(Self { raw, target, offscreen: None, cells: Vec::new(), _not_send: PhantomData })
     }
 
     /// Load the faces. On `false` the previous font stays.
@@ -251,9 +283,14 @@ impl Context {
     /// `cr` must be null or a valid Cairo context that stays valid until it is
     /// replaced or detached with null, or this `Context` is dropped.
     pub unsafe fn set_target(&mut self, cr: *mut cairo_t) {
+        let replaced = cr != self.target;
         self.target = cr;
         // SAFETY: upheld by the caller.
         unsafe { ffi::vtd_set_target(self.raw.as_ptr(), cr) }
+        // It was made for the old target, which may go away with its connection.
+        if replaced {
+            self.offscreen = None;
+        }
     }
 
     pub fn push_clip(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -266,34 +303,41 @@ impl Context {
         unsafe { ffi::vtd_pop_clip(self.raw.as_ptr()) }
     }
 
-    /// Draw into a temporary surface as large as the current clip, until
-    /// [`Self::pop_group`].
-    pub fn push_group(&mut self) {
-        if !self.target.is_null() {
-            // SAFETY: the target is live, see `set_target`.
-            unsafe { cairo_sys::cairo_push_group(self.target) }
+    /// Draw into a second surface of this size until [`Self::end_offscreen`], to then keep
+    /// only parts of it. Returns false, and changes nothing, if there is none to be had.
+    ///
+    /// Cairo cuts glyphs off at their nominal extents when a clip cuts into them, but not
+    /// otherwise. Drawing with more room than is kept makes the pixels independent of how
+    /// much is repainted at once. The surface is kept, and its old content with it.
+    pub fn begin_offscreen(&mut self, width: i32, height: i32) -> bool {
+        if self.target.is_null() {
+            return false;
         }
+        if self.offscreen.as_ref().is_none_or(|o| o.size != (width, height)) {
+            self.offscreen = Offscreen::new(self.target, width, height);
+        }
+        let Some(offscreen) = &self.offscreen else { return false };
+        // SAFETY: the context is live, and owns the surface behind `cr`.
+        unsafe { ffi::vtd_set_target(self.raw.as_ptr(), offscreen.cr) };
+        true
     }
 
-    /// Replace the rectangle's contents with what was drawn since [`Self::push_group`].
-    ///
-    /// Cairo cuts glyphs off at their nominal extents when a clip cuts into them,
-    /// but not otherwise. Drawing with more room than is kept makes the pixels
-    /// independent of how much is repainted at once.
-    pub fn pop_group(&mut self, x: i32, y: i32, w: i32, h: i32) {
+    /// Draw to the target again, replacing these rectangles of it with what the second
+    /// surface has there.
+    pub fn end_offscreen(&mut self, rects: &[(i32, i32, i32, i32)]) {
         let cr = self.target;
-        if cr.is_null() {
-            return;
-        }
-        // SAFETY: the target is live, and the caller has pushed a group.
+        let Some(offscreen) = &self.offscreen else { return };
+        // SAFETY: the target is live, see `set_target`, and so is the second surface.
         unsafe {
-            cairo_sys::cairo_pop_group_to_source(cr);
+            ffi::vtd_set_target(self.raw.as_ptr(), cr);
             cairo_sys::cairo_save(cr);
             cairo_sys::cairo_new_path(cr);
-            cairo_sys::cairo_rectangle(cr, x.into(), y.into(), w.into(), h.into());
-            cairo_sys::cairo_clip(cr);
+            for &(x, y, w, h) in rects {
+                cairo_sys::cairo_rectangle(cr, x.into(), y.into(), w.into(), h.into());
+            }
+            cairo_sys::cairo_set_source_surface(cr, cairo_sys::cairo_get_target(offscreen.cr), 0., 0.);
             cairo_sys::cairo_set_operator(cr, cairo_sys::OPERATOR_SOURCE);
-            cairo_sys::cairo_paint(cr);
+            cairo_sys::cairo_fill(cr);
             cairo_sys::cairo_restore(cr);
         }
     }

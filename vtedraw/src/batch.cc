@@ -121,6 +121,7 @@ Batch::append(Kind kind)
     g.kind = kind;
     g.font = nullptr;
     g.surface = nullptr;
+    g.clip.reset();
     g.rects.clear();
     g.glyphs.clear();
     return g;
@@ -179,14 +180,29 @@ Batch::glyphs(cairo_scaled_font_t *font, Paint const &paint,
 {
     if (n <= 0 || ink.empty())
         return;
+    if (cuts(ink)) {
+        /* A request of its own: Cairo cuts glyphs at the extents of their run
+         * when the clip cuts into those. */
+        int const index = m_used;
+        auto &g = append(Kind::Glyphs);
+        g.paint = paint;
+        g.bounds = ink;
+        g.clip = m_clip;
+        g.font = cairo_scaled_font_reference(font);
+        g.glyphs.insert(g.glyphs.end(), glyphs, glyphs + n);
+        cover(ink, index, 0);
+        return;
+    }
     Key const key{font, pack(paint.color), paint.alpha, int(paint.op)};
     auto &g = group_for(Kind::Glyphs, key, paint, ink, join);
     g.glyphs.insert(g.glyphs.end(), glyphs, glyphs + n);
 }
 
 void
-Batch::rect(Paint const &paint, Box const &box)
+Batch::rect(Paint const &paint, Box const &unclipped)
 {
+    /* Whole pixels, so clipping a rectangle is just making it smaller. */
+    Box const box = m_clip ? m_clip->intersect(unclipped) : unclipped;
     if (box.empty())
         return;
     Key const key{nullptr, pack(paint.color), paint.alpha, int(paint.op)};
@@ -203,6 +219,8 @@ Batch::image(cairo_surface_t *image, int x, int y, Box const &ink)
     g.x = x;
     g.y = y;
     g.bounds = ink;
+    if (cuts(ink))
+        g.clip = m_clip;
     cover(ink, index, 0);
 }
 
@@ -213,6 +231,13 @@ Batch::flush(cairo_t *cr)
         cairo_save(cr);
         for (int i = 0; i < m_used; i++) {
             auto &g = m_groups[i];
+            if (g.clip) {
+                cairo_save(cr);
+                cairo_new_path(cr);
+                cairo_rectangle(cr, g.clip->x0, g.clip->y0,
+                                g.clip->x1 - g.clip->x0, g.clip->y1 - g.clip->y0);
+                cairo_clip(cr);
+            }
             cairo_new_path(cr);
             switch (g.kind) {
             case Kind::Rects:
@@ -234,6 +259,8 @@ Batch::flush(cairo_t *cr)
                 cairo_fill(cr);
                 break;
             }
+            if (g.clip)
+                cairo_restore(cr);
         }
         cairo_restore(cr);
     }

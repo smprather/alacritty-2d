@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -17,6 +18,15 @@ namespace vtd {
 struct Box {
     int x0, y0, x1, y1;
     bool empty() const { return x0 >= x1 || y0 >= y1; }
+    bool contains(Box const &b) const
+    {
+        return b.x0 >= x0 && b.y0 >= y0 && b.x1 <= x1 && b.y1 <= y1;
+    }
+    Box intersect(Box const &b) const
+    {
+        return {b.x0 > x0 ? b.x0 : x0, b.y0 > y0 ? b.y0 : y0,
+                b.x1 < x1 ? b.x1 : x1, b.y1 < y1 ? b.y1 : y1};
+    }
 };
 
 struct Paint {
@@ -39,6 +49,10 @@ public:
     /* `image` painted with its top-left corner at (x, y). */
     void image(cairo_surface_t *image, int x, int y, Box const &ink);
 
+    /* Clip what is added from now on. It is part of the items, so that a
+     * change of clip doesn't have to flush. */
+    void set_clip(std::optional<Box> const &clip) { m_clip = clip; }
+
     bool empty() const { return m_used == 0; }
     void flush(cairo_t *cr);
     void discard();
@@ -54,6 +68,7 @@ private:
         cairo_surface_t *surface;
         int x, y;
         Box bounds;
+        std::optional<Box> clip;
         std::vector<cairo_rectangle_int_t> rects;
         std::vector<cairo_glyph_t> glyphs;
     };
@@ -88,10 +103,14 @@ private:
     bool conflicts(Box const &box, int group, uint32_t join, bool may_overlap) const;
     void cover(Box const &box, int group, uint32_t join);
     Group &append(Kind kind);
+    /* Whether the clip changes how an item with this ink comes out. Cairo
+     * drops a clip that contains the ink, and so can we. */
+    bool cuts(Box const &ink) const { return m_clip && !m_clip->contains(ink); }
 
     std::vector<Group> m_groups; /* the first m_used are live; capacity is kept */
     int m_used{0};
     uint32_t m_join{0};
+    std::optional<Box> m_clip;
     std::unordered_map<Key, Recent, KeyHash> m_latest;
     std::pair<Key const, Recent> *m_last{nullptr}; /* in m_latest */
     std::vector<Bin> m_bins;

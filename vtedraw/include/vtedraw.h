@@ -107,8 +107,9 @@ void vtd_draw_cells(VtdContext *ctx, const VtdCell *cells, size_t n_cells, const
 
 /* Between these, drawing calls are collected and sent grouped by colour and
  * font, with the pixels they would have drawn one by one. Nothing reaches the
- * target before the last end, or a clip or target change, so the caller must
- * not draw on it or read it in between. They nest. */
+ * target before the last end or a target change, so the caller must not draw
+ * on it or read it in between. Clips pushed inside don't send anything yet.
+ * They nest. */
 void vtd_begin_batch(VtdContext *ctx);
 void vtd_end_batch(VtdContext *ctx);
 

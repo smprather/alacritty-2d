@@ -556,6 +556,7 @@ impl CpuRenderer {
         }
 
         let mut painted = 0;
+        let mut rects = Vec::new();
         for (bands, columns) in cpu_diff::rectangles(&repaint, units) {
             let rect = layout.rect(&bands, &columns);
             if rect.width <= 0 || rect.height <= 0 {
@@ -563,32 +564,13 @@ impl CpuRenderer {
             }
             painted += bands.filter(|&band| band > 0 && band <= layout.lines).count()
                 * (columns.end.min(units - 1) - columns.start.max(1));
-
-            // Everything reaching into the area is drawn into a group with room
-            // for all of it, of which only the area is kept.
-            let (dx, dy) = (5 * layout.cell_width, 3 * cell_height);
-            self.context.push_clip(
-                rect.x - dx,
-                rect.y - dy,
-                rect.width + 2 * dx,
-                rect.height + 2 * dy,
-            );
-            self.context.push_group();
-            self.context.clear(
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                color(frame.background),
-                f64::from(frame.opacity),
-            );
-            self.paint_area(size, &layout, &rows, rect);
-            self.context.pop_group(rect.x, rect.y, rect.width, rect.height);
-            self.context.pop_clip();
-
-            present.push(rect);
+            rects.push(rect);
         }
 
+        self.paint(size, &layout, &rows, &rects, frame.background, frame.opacity);
+        present.extend(rects);
+
+        self.context.begin_batch();
         for overlay in &frame.overlays {
             match overlay {
                 Overlay::Cells(cells) => {
@@ -600,6 +582,7 @@ impl CpuRenderer {
                 Overlay::Rects(rects) => self.fill_rects(rects),
             }
         }
+        self.context.end_batch();
 
         if log_enabled!(Level::Trace) {
             let sent: i64 =
@@ -642,40 +625,56 @@ impl CpuRenderer {
         }
     }
 
-    /// Paint a cleared part of the window.
-    fn paint_area(
+    /// Repaint parts of the back pixmap.
+    ///
+    /// Everything reaching into them is drawn offscreen with room for all of it,
+    /// of which only the parts are kept.
+    fn paint(
         &mut self,
         size: &SizeInfo,
         layout: &Layout,
         rows: &[&[RenderableCell]],
-        rect: x11canvas::Rect,
+        rects: &[x11canvas::Rect],
+        background: Rgb,
+        opacity: f32,
     ) {
-        let overlaps =
-            |(start, end): (i32, i32)| start < rect.y + rect.height && rect.y < end;
-        // Cells which can reach into the area: a wide glyph starting two columns before
-        // it, up to the one next to it.
-        let column = |x: i32| (x - layout.left).div_euclid(layout.cell_width);
-        let first = (column(rect.x) - 2).max(0) as usize;
-        let last = (column(rect.x + rect.width - 1) + 3).max(0) as usize;
-        let near = |row: &&[RenderableCell]| {
-            let start = row.partition_point(|cell| cell.point.column.0 < first);
-            let end = row.partition_point(|cell| cell.point.column.0 < last);
-            start..end
-        };
+        if rects.is_empty() || !self.context.begin_offscreen(layout.width, layout.height) {
+            // With nowhere to draw, try again with the next frame.
+            if !rects.is_empty() {
+                self.shown.clear();
+            }
+            return;
+        }
+
+        self.context.begin_batch();
+        for rect in rects {
+            self.context.clear(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                color(background),
+                f64::from(opacity),
+            );
+        }
 
         // All backgrounds come first, so they don't cover text reaching in from another line.
+        // Each cell is drawn once, however many rectangles it reaches into.
         for (line, row) in rows.iter().enumerate() {
-            if overlaps(layout.band(line + 1)) {
-                self.paint_backgrounds(size, &row[near(row)]);
+            for cells in near(layout, row, rects, layout.band(line + 1)) {
+                self.paint_backgrounds(size, cells);
             }
         }
+        // Lines next to a rectangle keep their pixels, but their text reaches into it.
+        for (line, row) in rows.iter().enumerate() {
+            for cells in near(layout, row, rects, layout.text_span(line)) {
+                self.paint_text(size, layout, cells);
+            }
+        }
+        self.context.end_batch();
 
-        // Lines next to the area keep their pixels, but their text reaches into it.
-        for (line, row) in rows.iter().enumerate() {
-            if overlaps(layout.text_span(line)) {
-                self.paint_text(size, layout, &row[near(row)]);
-            }
-        }
+        let rects: Vec<_> = rects.iter().map(|r| (r.x, r.y, r.width, r.height)).collect();
+        self.context.end_offscreen(&rects);
     }
 
     fn paint_backgrounds(&mut self, size: &SizeInfo, row: &[RenderableCell]) {
@@ -732,6 +731,41 @@ impl CpuRenderer {
 
         self.context.pop_clip();
     }
+}
+
+/// The parts of a line with cells which can reach into any of the rectangles
+/// from within `span`, its top and bottom.
+fn near<'a>(
+    layout: &Layout,
+    row: &'a [RenderableCell],
+    rects: &[x11canvas::Rect],
+    (top, bottom): (i32, i32),
+) -> impl Iterator<Item = &'a [RenderableCell]> + use<'a> {
+    // A wide glyph starting two columns before a rectangle, up to the one next to it.
+    let column = |x: i32| (x - layout.left).div_euclid(layout.cell_width);
+    let mut ranges: Vec<_> = rects
+        .iter()
+        .filter(|rect| top < rect.y + rect.height && rect.y < bottom)
+        .map(|rect| {
+            let first = (column(rect.x) - 2).max(0) as usize;
+            let last = (column(rect.x + rect.width - 1) + 3).max(0) as usize;
+            first..last
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, merged| {
+        let touches = next.start <= merged.end;
+        if touches {
+            merged.end = merged.end.max(next.end);
+        }
+        touches
+    });
+
+    ranges.into_iter().map(move |range| {
+        let start = row.partition_point(|cell| cell.point.column.0 < range.start);
+        let end = row.partition_point(|cell| cell.point.column.0 < range.end);
+        &row[start..end]
+    })
 }
 
 /// Whether a cell's glyph is known to stay within a cell of its own.

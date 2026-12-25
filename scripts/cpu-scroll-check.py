@@ -174,6 +174,7 @@ def counts(side, offset):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
+    parser.add_argument("--reference", help="binary for the full repaints, if not the same one")
     parser.add_argument("--opacity", default="1.0")
     parser.add_argument("--only", help="skip other steps than those starting with this")
     parser.add_argument("--no-compare", action="store_true", help="only count")
@@ -188,7 +189,8 @@ def main():
         sides.append(Side(root, "partial", binary, args.opacity, {}))
         if not args.no_compare:
             full = {"ALACRITTY_CPU_FULL_REPAINT": "1"}
-            sides.append(Side(root, "full", binary, args.opacity, full))
+            reference = os.path.abspath(args.reference) if args.reference else binary
+            sides.append(Side(root, "full", reference, args.opacity, full))
         time.sleep(2)
         offset = 0
         for name, commands, wait in steps:
