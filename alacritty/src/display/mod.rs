@@ -1567,14 +1567,6 @@ impl Display {
         // Mark that we've used a frame.
         self.window.has_frame = false;
 
-        // A frame drawn early leaves the tick which is already on its way. Computing another
-        // would push the ticks further into the future with every such frame.
-        let window_id = self.window.id();
-        let timer_id = TimerId::new(Topic::Frame, window_id);
-        if scheduler.scheduled(timer_id) {
-            return;
-        }
-
         // Get the display vblank interval.
         let monitor_vblank_interval = 1_000_000.
             / self
@@ -1587,9 +1579,19 @@ impl Display {
         let monitor_vblank_interval =
             Duration::from_micros((1000. * monitor_vblank_interval) as u64);
 
-        let swap_timeout = self.frame_timer.compute_timeout(monitor_vblank_interval);
+        let mut swap_timeout = self.frame_timer.compute_timeout(monitor_vblank_interval);
 
+        let window_id = self.window.id();
+        let timer_id = TimerId::new(Topic::Frame, window_id);
         let event = Event::new(EventType::Frame, window_id);
+
+        if matches!(*self.backend, Backend::Cpu(_)) {
+            // A frame drawn early counts the timer's tick again, which would push the ticks
+            // further into the future with every such frame. The tick still on its way is
+            // replaced by one which is this frame's.
+            swap_timeout = self.frame_timer.limit(swap_timeout, monitor_vblank_interval);
+            scheduler.unschedule(timer_id);
+        }
 
         scheduler.schedule(event, swap_timeout, false, timer_id);
     }
@@ -1711,6 +1713,15 @@ impl FrameTimer {
     pub fn new() -> Self {
         let now = Instant::now();
         Self { base: now, last_synced_timestamp: now, refresh_interval: Duration::ZERO }
+    }
+
+    /// Keep the next sync point within one interval, however often frames were drawn.
+    fn limit(&mut self, timeout: Duration, refresh_interval: Duration) -> Duration {
+        if timeout <= refresh_interval {
+            return timeout;
+        }
+        self.last_synced_timestamp = Instant::now() + refresh_interval;
+        refresh_interval
     }
 
     /// Compute the delay that we should use to achieve the target frame
