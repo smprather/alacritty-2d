@@ -1,0 +1,3 @@
+#!/bin/sh
+# The README chart and tables from the records of bench/frontpage: bench/frontpage-report RECORDS --out DIR
+cd "$(dirname "$0")" && exec python3 -m xtrp.frontreport "$@"

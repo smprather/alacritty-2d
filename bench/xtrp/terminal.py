@@ -1,4 +1,4 @@
-"""Launch a terminal build (xfce4-terminal or Alacritty) on a test display with pinned settings.
+"""Launch a terminal build (xfce4-terminal, gnome-terminal or Alacritty) on a test display with pinned settings.
 
 Alacritty gets conf/alacritty.toml.in, filled from the same values, and starts with --config-file.
 
@@ -273,7 +273,58 @@ class _Alacritty(object):
         return {key: m.group(1).strip() if m else None for key, m in found.items()}
 
 
-KINDS = {"xfce4-terminal": _Xfce(), "alacritty": _Alacritty()}
+class _Gnome(object):
+    """gnome-terminal: a client that asks its server, started by the run's private D-Bus session, for a
+    window. The server draws, so it is the process measured. Settings go in a GSettings key file."""
+
+    # Cut to 15 bytes. The client is "gnome-terminal", without the dash.
+    comm = "gnome-terminal-"
+    PROFILE = "b1dcc9dd-5262-4d8d-a863-c897e6d979b9"
+
+    @staticmethod
+    def startup_args(title):
+        return ["--wait", "--title", title, "--"]
+
+    def prepare(self, term):
+        if term.settings:
+            raise ValueError("settings are terminalrc keys")
+        rc = _rc_values()
+        columns, lines = SIZES["small"].split("x")
+        root, profiles = "org/gnome/terminal/legacy", "org/gnome/terminal/legacy/profiles:"
+        groups = {
+            root: {"default-show-menubar": "false", "headerbar": "false", "confirm-close": "false",
+                   "schema-version": "uint32 3"},
+            profiles: {"default": "'%s'" % self.PROFILE, "list": "['%s']" % self.PROFILE},
+            "%s/:%s" % (profiles, self.PROFILE): {
+                "use-system-font": "false", "font": "'%s'" % FONTS[term.font],
+                "use-theme-colors": "false", "foreground-color": "'%s'" % _hex(rc["ColorForeground"]),
+                "background-color": "'%s'" % _hex(rc["ColorBackground"]),
+                "palette": "[%s]" % ", ".join("'%s'" % _hex(c) for c in rc["ColorPalette"].split(";")),
+                "bold-is-bright": "false", "bold-color-same-as-fg": "true", "audible-bell": "false",
+                "cursor-blink-mode": "'off'", "cursor-shape": "'block'", "scrollbar-policy": "'never'",
+                "scrollback-unlimited": "false", "scrollback-lines": rc["ScrollingLines"],
+                "default-size-columns": columns, "default-size-rows": lines}}
+        cfg = os.path.join(term.workdir, "home", ".config", "glib-2.0", "settings")
+        os.makedirs(cfg, exist_ok=True)
+        with open(os.path.join(cfg, "keyfile"), "w") as f:
+            for name, keys in groups.items():
+                f.write("[%s]\n%s\n" % (name, "".join("%s=%s\n" % kv for kv in keys.items())))
+        return (["--wait"] + _SIZE_ARGS[term.size] + ["--title", term.title, "--"],
+                {"GSETTINGS_BACKEND": "keyfile"})
+
+    def await_filled(self, term):
+        return None
+
+    def check_log(self, term, log):
+        return None
+
+    def details(self, term, log):
+        from xtrp import live
+        libs = live.lib_versions(term.pid)
+        return {"vte": libs.get("vte"), "gtk": libs.get("gtk")}
+
+
+KINDS = {"xfce4-terminal": _Xfce(), "alacritty": _Alacritty(), "gnome-terminal": _Gnome()}
 
 
 def proc_stat(pid):
@@ -301,6 +352,20 @@ def descendants(pid):
         for child in children.get(todo.pop(), []):
             out.append(child)
             todo.append(child[0])
+    return out
+
+
+def _with_home(home):
+    """[(pid, None)] of processes whose HOME is `home`: a D-Bus service's parent is not the bus."""
+    want, out = b"HOME=" + os.fsencode(home), []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                with open("/proc/%s/environ" % name, "rb") as f:
+                    if want in f.read().split(b"\0"):
+                        out.append((int(name), None))
+            except OSError:
+                pass
     return out
 
 
@@ -338,7 +403,10 @@ class Terminal(object):
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             # The launched process itself when started directly (no dbus-run-session), else a child.
-            for pid, _ in [(self._proc.pid, None)] + descendants(self._proc.pid):
+            started = [(self._proc.pid, None)] + descendants(self._proc.pid)
+            if self.build.kind == "gnome-terminal":
+                started += _with_home(os.path.join(self.workdir, "home"))
+            for pid, _ in started:
                 st = proc_stat(pid)
                 if st and st[2].startswith(KINDS[self.build.kind].comm):
                     return pid

@@ -11,7 +11,7 @@ _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 DEFAULT_BUILDS = os.path.join(_REPO, "bench", "builds.json")
 
 
-KINDS = ("xfce4-terminal", "alacritty")
+KINDS = ("xfce4-terminal", "alacritty", "gnome-terminal")
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
 
 

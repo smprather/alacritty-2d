@@ -102,6 +102,11 @@ _TICK = float(os.sysconf("SC_CLK_TCK"))
 def _processes():
     """{pid: (ppid, starttime, CPU ticks with reaped children, command line)}."""
     out = {}
+    ancestors, pid = {1}, os.getppid()        # any of them may adopt and reap what we started
+    while pid > 1:
+        ancestors.add(pid)
+        with open("/proc/%d/stat" % pid) as f:
+            pid = int(f.read().rsplit(")", 1)[1].split()[1])
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
@@ -113,7 +118,7 @@ def _processes():
         except OSError:
             continue
         ticks = int(fields[11]) + int(fields[12])
-        if name != "1":                       # init reaps orphans, ours among them
+        if int(name) not in ancestors:
             ticks += int(fields[13]) + int(fields[14])
         out[int(name)] = (int(fields[1]), int(fields[19]), ticks, cmd)
     return out

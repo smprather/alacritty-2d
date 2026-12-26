@@ -121,9 +121,9 @@ class Nx(object):
 
     name = "nx"
 
-    def __init__(self, width, height, link="lan", pack="16m-jpeg-9", rtt_ms=25.0):
+    def __init__(self, width, height, link="lan", pack="16m-jpeg-9", rtt_ms=25.0, shim=True):
         self.width, self.height = width, height
-        self.link, self.pack, self.rtt_ms = link, pack, rtt_ms
+        self.link, self.pack, self.rtt_ms, self.use_shim = link, pack, rtt_ms, shim
 
     def __enter__(self):
         self.dir = tempfile.mkdtemp(prefix="xtrp-nx-")
@@ -176,8 +176,9 @@ class Nx(object):
         self.pid = self.agent.pid
         self.nx_window, _ = xlat.wait_window(self.display, "NX Agent", timeout_ms=15000)
         self._await(self._agent_up, "nxagent's display")
-        self.shim = xi2shim.Shim(self.term_display)
-        self.term_display = self.shim.display
+        if self.use_shim:
+            self.shim = xi2shim.Shim(self.term_display)
+            self.term_display = self.shim.display
 
     def _agent_up(self):
         try:
