@@ -11,6 +11,7 @@ import itertools
 import json
 import os
 import random
+import re
 import shlex
 import signal
 import sys
@@ -23,7 +24,7 @@ MIB = 1 << 20
 _BENCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONF = os.path.join(_BENCH, "conf")
 NVIM_INIT = os.path.join(CONF, "nvim", "init.lua")
-TMUX_CONF = os.path.join(CONF, "tmux.conf")
+TMUX_CONF = os.environ.get("XTRP_TMUX_CONF") or os.path.join(CONF, "tmux.conf")
 _POOL = 2048
 _socket_counter = itertools.count(1)
 
@@ -266,7 +267,8 @@ def _env_prefix(ctx, *assignments):
 
 
 def _payload(ctx, name, *extra):
-    return (_env_prefix(ctx, "PYTHONPATH=" + _BENCH)
+    history = ["XTRP_HISTORY=%d" % HISTORY_LIMIT] if "XTRP_HISTORY" in os.environ else []
+    return (_env_prefix(ctx, "PYTHONPATH=" + _BENCH, *history)
             + [sys.executable, "-m", "xtrp", "workload", name, "--status", ctx.status_path,
                "--go", ctx.go_path] + list(extra))
 
@@ -328,6 +330,9 @@ _FIVE_SPLITS = (("-h", "-f", "-l", "28", "-t", "%0"), ("-h", "-l", "50%", "-t", 
 _SIX_SPLITS = (("-h", "-t", "%0"), ("-v", "-t", "%0"), ("-v", "-t", "%1"), ("-h", "-t", "%2"),
                ("-h", "-t", "%3"))
 LOG_TICK_S = 0.5
+# lines of history a pane may keep, and lines that pane-text prints: the first fills up with the second
+HISTORY_LIMIT = int(os.environ.get("XTRP_HISTORY", "2000"))
+TEXT_LINES = max(200, HISTORY_LIMIT if "XTRP_HISTORY" in os.environ else 0)
 FLOOD_LINES_PER_S = 2000
 SHELL_PANE = ["env", "PS1=$ ", "bash", "--norc", "--noprofile", "-i"]
 DRAG_CELLS, DRAG_STEP_MS, DRAGS = 20, 16, 6
@@ -388,7 +393,7 @@ def _quote(argv):
 def _scene(ctx, first, splits, others, extra=()):
     """The argv of a tmux session of fixed size: pane %0 runs `first`, then `splits` with `others`
     in them. The layout is built by a script file, sourced by the new session."""
-    lines = ["set-option -g history-limit 2000",
+    lines = ["set-option -g history-limit %d" % HISTORY_LIMIT,
              "resize-window -x %d -y %d" % (SCENE_W, SCENE_H),
              "set-option -gw fill-character ' '",
              # no clock, host name or command name in the status line: the same bytes on every run
@@ -471,6 +476,29 @@ def _tmux_zoom(ctx):
                   extra=["select-layout tiled", "select-layout %s" % shlex.quote(zoom_layout())])
 
 
+def _tmux_window_switch(ctx):
+    """Two windows of six full panes; `a` and BackSpace go to the next and the previous window."""
+    others = [_pane(ctx, "pane-text", "--seed", str(n)) for n in range(2, 7)]
+    second = ["new-window -d -n more %s" % shlex.quote(_quote(_pane(ctx, "pane-text", "--seed", "7")))]
+    # the panes of a private server are numbered in order: the second window's start at %6
+    for split, n in zip(_SIX_SPLITS, range(8, 13)):
+        moved = [("%%%d" % (int(a[1:]) + 6)) if a.startswith("%") else a for a in split]
+        second.append("split-window -d %s %s" % (_quote(moved), shlex.quote(_quote(_pane(ctx, "pane-text", "--seed", str(n))))))
+    return _scene(ctx, _pane(ctx, "pane-text", "--seed", "1"), _SIX_SPLITS, others,
+                  extra=["select-layout tiled"] + second + ["select-layout -t :1 %s" % shlex.quote(zoom_layout()),
+                         "resize-window -t :1 -x %d -y %d" % (SCENE_W, SCENE_H),
+                         "bind-key -n a next-window", "bind-key -n BSpace previous-window"])
+
+
+def _tmux_nvim_zoom(ctx):
+    """Six panes, three of them nvim; `a` and BackSpace zoom and unzoom the first, an nvim."""
+    nvim = ["env", "LANG=C.UTF-8", _nvim(), "-u", NVIM_INIT, "-i", "NONE", "-n", _source_file(ctx, "zoom.c", 400)]
+    others = [nvim, _pane(ctx, "pane-text", "--seed", "2"), nvim, _pane(ctx, "pane-text", "--seed", "3"),
+              _pane(ctx, "pane-text", "--seed", "4")]
+    return _scene(ctx, nvim, _SIX_SPLITS, others,
+                  extra=["select-layout tiled", "bind-key -n a resize-pane -Z", "bind-key -n BSpace resize-pane -Z"])
+
+
 def _tmux_border_drag(ctx):
     """Five full panes and the mouse on, for dragging the border right of the top left pane. No program
     that repaints on a resize: tmux holds back a pane's new size for up to 250 ms, which would put the
@@ -491,6 +519,10 @@ WORKLOADS = {w.name: w for w in (
              complete=True),
     Workload("tmux-layout-switch", "latency", _tmux_layout_switch, 60, e2e=False, samples=30,
              interval_ms=300, complete=True),
+    Workload("tmux-window-switch", "latency", _tmux_window_switch, 60, e2e=False, samples=30, interval_ms=300,
+             complete=True),
+    Workload("tmux-nvim-zoom", "latency", _tmux_nvim_zoom, 60, e2e=False, samples=30, interval_ms=600,
+             complete=True),
     Workload("tmux-zoom", "zoom", _tmux_zoom, 120, e2e=False),
     Workload("tmux-border-drag", "drag", _tmux_border_drag, 60, e2e=False),
     Workload("shell-echo", "latency",
@@ -605,7 +637,7 @@ def _await_go(go, timeout_s=600.0):
 
 def _pane_text(seed):
     """Fill a pane with coloured compiler output, then stay."""
-    _write_all(b"".join(gen_compile_log(200, seed)))
+    _write_all(b"".join(gen_compile_log(TEXT_LINES, seed)))
     while True:
         time.sleep(3600)
 
@@ -626,13 +658,25 @@ def app_lines(seed, n=80):
     return ["  ".join(pieces[(3 * i + j) % len(pieces)] for j in range(3)) for i in range(n)]
 
 
+def clipped(line, cols):
+    """`line` cut to `cols` columns, as a full-screen program does itself; escape sequences take none."""
+    out, width = [], 0
+    for esc, char in re.findall("(\x1b\\[[0-9;?]*[a-zA-Z])|(.)", line):
+        if char:
+            width += 1
+            if width > cols:
+                break
+        out.append(esc or char)
+    return "".join(out)
+
+
 def app_frame(seed, lines, cols, rows):
     """The whole screen of a pane-app of cols x rows: a header naming the size, then text clipped at
-    the right edge (autowrap off)."""
+    the right edge."""
     out = ["\x1b[?25l\x1b[?7l"]
     header = "\x1b[7m pane %d  %dx%d \x1b[0m" % (seed, cols, rows)
     for y, line in enumerate([header] + lines[:rows - 1]):
-        out.append("\x1b[%d;1H\x1b[0m\x1b[2K%s" % (y + 1, line))
+        out.append("\x1b[%d;1H\x1b[0m\x1b[2K%s" % (y + 1, clipped(line, cols)))
     out.append("\x1b[0m\x1b[J" if len(lines) < rows - 1 else "\x1b[0m")
     return "".join(out).encode("utf-8")
 

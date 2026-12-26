@@ -57,7 +57,8 @@ def platform_tag(os_release="/etc/os-release"):
 
 def tool(name):
     """Absolute path of tool `name`, or None. nvim/tmux prefer the bench-image builds."""
-    preferred = _PREFERRED.get(name)
+    preferred = os.environ.get("XTRP_TMUX") if name == "tmux" else None
+    preferred = preferred or _PREFERRED.get(name)
     if preferred and os.access(preferred, os.X_OK):
         return preferred
     if os.path.isabs(name):

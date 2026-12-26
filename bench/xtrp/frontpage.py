@@ -31,7 +31,7 @@ _ENV = {"LIBGL_ALWAYS_SOFTWARE": "1", "WINIT_X11_SCALE_FACTOR": "1"}
 _PAD = "[window]\npadding = { x = 1, y = 1 }\n[font]\noffset = { x = 0, y = 0 }\n"
 BUILDS = {
     "alacritty": Build("alacritty", WORK + "/alacritty-stock", _ENV, "alacritty", _PAD),
-    "alacritty-2d": Build("alacritty-2d", WORK + "/alacritty-base", _ENV, "alacritty",
+    "alacritty-2d": Build("alacritty-2d", os.environ.get("XTRP_2D", WORK + "/alacritty-release"), _ENV, "alacritty",
                           _PAD + '[debug]\nrenderer = "cpu"\n', ("Using OpenGL",)),
     "gnome-terminal": Build("gnome-terminal", next(p for p in ("/usr/bin/gnome-terminal.real", "/usr/bin/gnome-terminal")
                                                      if os.path.exists(p)), {}, "gnome-terminal"),
@@ -41,14 +41,15 @@ BUILDS = {
 NX_BUILDS = dict(BUILDS, alacritty=Build("alacritty", WORK + "/alacritty-stock-xi1", _ENV, "alacritty", _PAD))
 GRID, CELL = (191, 56), (10, 19)
 TRANSPORTS = {"vnc": ("vnc",), "nx": ("nx", "adsl", "16m-jpeg-9", 25.0, False)}
-WORKLOADS = {"vnc": ["tmux-5pane-type", "tmux-5pane-load", "tmux-5pane-scroll", "tmux-layout-switch", "tmux-zoom",
+WORKLOADS = {"vnc": ["tmux-5pane-type", "tmux-5pane-load", "tmux-5pane-scroll", "tmux-layout-switch",
+                     "tmux-window-switch", "tmux-zoom",
                      "tmux-border-drag", "nvim-scroll", "bulk-ascii", "tmux-bulk-split"]}
 WORKLOADS["nx"] = WORKLOADS["vnc"]
 BULK_BYTES = 60 << 20
 # Slower than the harness's usual keys: each terminal must have finished with one before the next comes,
 # or a late paint for an earlier key would pass for a quick answer. {workload: (keys, ms between them)}
 PACE = {"tmux-5pane-type": (24, 500), "tmux-5pane-load": (24, 800), "tmux-5pane-scroll": (24, 800),
-        "tmux-layout-switch": (18, 800)}
+        "tmux-layout-switch": (18, 800), "tmux-window-switch": (18, 800)}
 ZOOM_INTERVAL_MS, ZOOM_CYCLES = 1500, 2
 FONTS_CONF = """<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">

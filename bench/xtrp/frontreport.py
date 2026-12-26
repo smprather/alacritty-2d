@@ -19,6 +19,7 @@ WAITS = (
     ("Type a key while another pane floods", "tmux-5pane-load", "latency_ms", True),
     ("Scroll one line in less", "tmux-5pane-scroll", "latency_ms", True),
     ("Switch the tmux layout", "tmux-layout-switch", "complete_ms", True),
+    ("Switch to another tmux window", "tmux-window-switch", "complete_ms", True),
     ("Zoom a pane", "tmux-zoom", "zoom_complete_ms", True),
     ("Unzoom it", "tmux-zoom", "unzoom_complete_ms", False),
     ("Drag a pane border: how far it trails", "tmux-border-drag", "drag_lag_ms", True),
