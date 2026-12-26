@@ -24,6 +24,9 @@ use crate::renderer::Error;
 use crate::renderer::cpu_diff::{self, ANCHORED, Key, UNKNOWN};
 use crate::renderer::rects::RenderRect;
 
+/// Lines of text to send at once while repainting the whole window.
+const PART_LINES: usize = 14;
+
 /// Frames the server may be behind before drawing is put off. One is normal, and
 /// waiting for it would delay the echo of a keypress.
 const MAX_FRAMES_PENDING: usize = 2;
@@ -636,9 +639,8 @@ impl CpuRenderer {
             }
         }
 
-        let mut repaint: Vec<bool> = (0..new.len())
-            .map(|i| overlaid[i] || self.shown[i] != new[i])
-            .collect();
+        let mut repaint: Vec<bool> =
+            (0..new.len()).map(|i| overlaid[i] || self.shown[i] != new[i]).collect();
         // With most of the window changed, one rectangle is cheaper than many.
         if repaint.iter().filter(|&&unit| unit).count() * 3 > repaint.len() * 2 {
             repaint.fill(true);
@@ -719,7 +721,8 @@ impl CpuRenderer {
     /// Repaint parts of the back pixmap.
     ///
     /// Everything reaching into them is drawn offscreen with room for all of it,
-    /// of which only the parts are kept.
+    /// of which only the parts are kept. Without anything to keep out of it, the
+    /// back pixmap is drawn to directly, which saves the server a copy of the window.
     fn paint(
         &mut self,
         size: &SizeInfo,
@@ -729,11 +732,14 @@ impl CpuRenderer {
         background: Rgb,
         opacity: f32,
     ) {
-        if rects.is_empty() || !self.context.begin_offscreen(layout.width, layout.height) {
+        if rects.is_empty() {
+            return;
+        }
+        let whole = x11canvas::Rect { x: 0, y: 0, width: layout.width, height: layout.height };
+        let offscreen = !rects.contains(&whole);
+        if offscreen && !self.context.begin_offscreen(layout.width, layout.height) {
             // With nowhere to draw, try again with the next frame.
-            if !rects.is_empty() {
-                self.shown.clear();
-            }
+            self.shown.clear();
             return;
         }
 
@@ -758,14 +764,25 @@ impl CpuRenderer {
         }
         // Lines next to a rectangle keep their pixels, but their text reaches into it.
         for (line, row) in rows.iter().enumerate() {
+            // The server can already draw the first parts while the others are prepared. None of
+            // it is visible before the back pixmap is copied to the window.
+            if !offscreen && line % PART_LINES == 0 {
+                self.context.end_batch();
+                if let Some(Err(err)) = self.canvas.as_ref().map(|canvas| canvas.flush()) {
+                    debug!("Error sending part of a frame: {err}");
+                }
+                self.context.begin_batch();
+            }
             for cells in near(layout, row, rects, layout.text_span(line)) {
                 self.paint_text(size, layout, cells);
             }
         }
         self.context.end_batch();
 
-        let rects: Vec<_> = rects.iter().map(|r| (r.x, r.y, r.width, r.height)).collect();
-        self.context.end_offscreen(&rects);
+        if offscreen {
+            let rects: Vec<_> = rects.iter().map(|r| (r.x, r.y, r.width, r.height)).collect();
+            self.context.end_offscreen(&rects);
+        }
     }
 
     fn paint_backgrounds(&mut self, size: &SizeInfo, row: &[RenderableCell]) {

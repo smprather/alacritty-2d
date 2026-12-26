@@ -137,6 +137,8 @@ class Side:
             "[debug]\nrenderer = 'cpu'\n"
         )
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ALACRITTY", "WAYLAND", "XDG_", "TMUX"))}
+        # Clicks on links would open a browser over the window.
+        env["BROWSER"] = "true"
         if self.command:
             env["TERM"] = "xterm-256color"
         env.setdefault("RUST_BACKTRACE", "1")

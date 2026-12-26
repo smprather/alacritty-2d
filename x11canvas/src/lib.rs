@@ -305,6 +305,13 @@ impl Canvas {
         self.back.cr
     }
 
+    /// Send what was drawn to the back pixmap so far, for the server to start on it.
+    pub fn flush(&self) -> Result<(), Error> {
+        // SAFETY: the surface lives as long as `back`.
+        unsafe { cairo::cairo_surface_flush(self.back.surface) };
+        self.conn.flush().map_err(lost)
+    }
+
     /// Copy the rectangles from the back pixmap to the window, and flush.
     pub fn present(&mut self, rects: &[Rect]) -> Result<(), Error> {
         self.check()?;
