@@ -40,7 +40,7 @@ impl Default for Debug {
             render_timer: Default::default(),
             highlight_damage: Default::default(),
             ref_test: Default::default(),
-            renderer: Default::default(),
+            renderer: RendererPreference::for_display(),
             prefer_egl: Default::default(),
         }
     }
@@ -60,4 +60,34 @@ pub enum RendererPreference {
 
     /// Software renderer for X11 which does not load OpenGL at all.
     Cpu,
+}
+
+impl RendererPreference {
+    /// The CPU renderer wherever there is an X11 display for it, or else what OpenGL has.
+    fn for_display() -> Option<Self> {
+        let x11 = cfg!(all(feature = "x11", not(any(target_os = "macos", windows))));
+        let display = std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty());
+        (x11 && display).then_some(Self::Cpu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use alacritty_config::SerdeReplace;
+
+    #[test]
+    fn configured_renderer_replaces_default() {
+        for (value, renderer) in [
+            ("'glsl3'", Some(RendererPreference::Glsl3)),
+            ("'cpu'", Some(RendererPreference::Cpu)),
+            ("'None'", None),
+        ] {
+            let mut debug = Debug { renderer: Some(RendererPreference::Cpu), ..Debug::default() };
+            let config = format!("renderer = {value}").parse::<toml::Table>().unwrap();
+            debug.replace(config.into()).unwrap();
+            assert_eq!(debug.renderer, renderer, "{value}");
+        }
+    }
 }

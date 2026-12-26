@@ -4,11 +4,11 @@
 > **alacritty-2d** is an experimental fork of [Alacritty](https://github.com/alacritty/alacritty),
 > not affiliated with the Alacritty project. It adds a CPU renderer for X11 built on VTE's
 > Cairo/Pango drawing code, for machines without a GPU that are used through remote desktops
-> (TigerVNC, NoMachine). It uses no OpenGL when `[debug] renderer = "cpu"` is set.
+> (TigerVNC, NoMachine). It is the default with an X11 display, and loads no OpenGL.
 >
 > Status: work in progress, but the CPU renderer draws, scrolls by copying (tmux panes included)
 > and repaints only the cells that changed. Configuration can also be written in Lua: see [`docs/lua.md`](docs/lua.md).
-> It builds for and runs on RHEL 8: see [`packaging/el8`](packaging/el8/README.md). It also starts on X
+> It builds for and runs on RHEL 8: see [`packaging`](packaging/README.md). It also starts on X
 > servers without XInput 2, as NX servers can be. Benchmarks: [`docs/bench`](docs/bench). Design: [`vtedraw/CONTRACT.md`](vtedraw/CONTRACT.md).
 >
 > `vtedraw/vte/` holds unmodified files from VTE 0.84.2 (LGPL-3.0-or-later; see the `COPYING`

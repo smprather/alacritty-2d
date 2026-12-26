@@ -49,47 +49,8 @@ inside() {
     cd /src
     CARGO_TARGET_DIR=/cache/target cargo build "${args[@]}"
 
-    local version name stage bin
-    version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' alacritty/Cargo.toml | head -n1)
-    name=alacritty-$version-el8-x86_64
-    stage=/tmp/stage/$name
-    bin=$stage/bin/alacritty
-    rm -rf /tmp/stage
-    install -D -m755 /cache/target/release/alacritty "$bin"
-    strip "$bin"
-    packaging/el8/check "$bin"
-
-    mkdir -p "$stage"/share/{terminfo,applications,doc/alacritty/licenses}
-    mkdir -p "$stage"/share/icons/hicolor/scalable/apps
-    tic -xe alacritty,alacritty-direct -o "$stage/share/terminfo" extra/alacritty.info
-    install -m755 packaging/session-check "$stage/bin/"
-    install -m644 extra/linux/Alacritty.desktop "$stage/share/applications/"
-    install -m644 extra/logo/alacritty-term.svg \
-        "$stage/share/icons/hicolor/scalable/apps/Alacritty.svg"
-    cp -r extra/completions "$stage/share/doc/alacritty/"
-    install -m644 packaging/el8/README.md "$stage/share/doc/alacritty/"
-
-    local page section base
-    for page in extra/man/*.scd; do
-        base=$(basename "$page" .scd)
-        section=${base##*.}
-        mkdir -p "$stage/share/man/man$section"
-        if command -v scdoc >/dev/null; then
-            scdoc <"$page" | gzip -n >"$stage/share/man/man$section/$base.gz"
-        else
-            install -m644 "$page" "$stage/share/man/man$section/"
-        fi
-    done
-
-    local licenses=$stage/share/doc/alacritty/licenses file
-    install -m644 LICENSE-APACHE LICENSE-MIT "$licenses/"
-    # VTE's drawing code is linked in: LGPL 3, which builds on the GPL's text.
-    for file in vtedraw/vte/COPYING.*; do
-        install -m644 "$file" "$licenses/VTE-$(basename "$file")"
-    done
-
-    tar -C /tmp/stage --owner=0 --group=0 -czf "/out/$name.tar.gz" "$name"
-    echo "wrote $name.tar.gz"
+    packaging/el8/check /cache/target/release/alacritty
+    packaging/stage /cache/target/release/alacritty el8 /out
 }
 
 if [ "${1:-}" = --inside ]; then

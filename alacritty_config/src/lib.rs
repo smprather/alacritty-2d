@@ -52,6 +52,12 @@ impl<'de, T: Deserialize<'de>> SerdeReplace for Vec<T> {
 
 impl<'de, T: SerdeReplace + Deserialize<'de>> SerdeReplace for Option<T> {
     fn replace(&mut self, value: Value) -> Result<(), Box<dyn Error>> {
+        // Like for options in configuration files.
+        if value.as_str().is_some_and(|value| value.eq_ignore_ascii_case("none")) {
+            *self = None;
+            return Ok(());
+        }
+
         match self {
             Some(inner) => inner.replace(value),
             None => replace_simple(self, value),

@@ -16,7 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(unix)]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, f32, mem};
 
@@ -69,6 +69,9 @@ use alacritty_terminal::tty::foreground_process_path;
 
 /// Duration after the last user input until an unlimited search is performed.
 pub const TYPING_SEARCH_DELAY: Duration = Duration::from_millis(500);
+
+/// What new instances are started with instead of this executable, if a script started this one.
+pub static LAUNCHER: OnceLock<String> = OnceLock::new();
 
 /// Maximum number of lines for the blocking search while still typing the search regex.
 const MAX_SEARCH_WHILE_TYPING: Option<usize> = Some(1000);
@@ -884,7 +887,8 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
 
     fn spawn_new_instance(&mut self) {
         let mut env_args = env::args();
-        let alacritty = env_args.next().unwrap();
+        let program = env_args.next().unwrap();
+        let alacritty = LAUNCHER.get().cloned().unwrap_or(program);
 
         let mut args: Vec<String> = Vec::new();
 

@@ -82,6 +82,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
 
+    // Wrapper scripts name themselves here, so that new instances go through them too. It is not
+    // passed on, since programs in the terminal may be started from another installation.
+    if let Ok(launcher) = env::var("ALACRITTY_LAUNCHER") {
+        if !launcher.is_empty() {
+            let _ = event::LAUNCHER.set(launcher);
+        }
+        // SAFETY: No other thread was started yet.
+        unsafe { env::remove_var("ALACRITTY_LAUNCHER") };
+    }
+
     // Load command line options.
     let options = Options::new();
 

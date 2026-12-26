@@ -68,7 +68,7 @@ It is available as a global and through `require("alacritty")`.
 | `config_dir`, `config_file` | Location of the file being run |
 | `home_dir`, `hostname` | May be `nil` if unknown |
 | `os` | `"linux"`, `"freebsd"`, `"macos"`, `"windows"`, ... |
-| `version` | Alacritty's version, like `"0.18.0-dev"` |
+| `version` | Alacritty's version, like `"2026.12.1"` |
 | `log_info(...)`, `log_warn(...)`, `log_error(...)` | Write to Alacritty's log; warnings and errors also appear in the terminal |
 | `merge(a, b)` | New table with `b` deep-merged into `a`: maps merge, lists are appended, otherwise `b` wins |
 

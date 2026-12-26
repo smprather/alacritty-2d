@@ -1,12 +1,12 @@
 [package]
 name = "alacritty"
-version = "0.18.0-dev"
+version = "2026.12.1"
 authors = ["Christian Duerr <contact@christianduerr.com>", "Joe Wilm <joe@jwilm.com>"]
 license = "Apache-2.0"
 description = "A fast, cross-platform, OpenGL terminal emulator"
 readme = "README.md"
-homepage = "https://alacritty.org"
-repository = "https://github.com/alacritty/alacritty"
+homepage = "https://github.com/smprather/alacritty-2d"
+repository = "https://github.com/smprather/alacritty-2d"
 edition.workspace = true
 rust-version.workspace = true
 

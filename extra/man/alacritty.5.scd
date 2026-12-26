@@ -1107,7 +1107,7 @@ relied upon.
 	runs through XWayland on Wayland. Changing to or from it requires a
 	restart.
 
-	Default: _"None"_
+	Default: _"cpu"_ with an X11 display, _"None"_ without
 
 *print_events* = _true_ | _false_
 
