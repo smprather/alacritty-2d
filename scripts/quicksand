@@ -1,0 +1,427 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = ["rich-click>=1.8", "rich>=13"]
+# ///
+"""Find out why a machine feels slow: its CPU, other people's jobs, the network file system, the shell's
+start-up files, or the display.
+
+The Python version is pinned so that the CPU numbers of two machines can be compared.
+"""
+
+import ctypes
+import ctypes.util
+import json
+import os
+import pty
+import random
+import shutil
+import platform
+import statistics
+import subprocess
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+import rich_click as click
+from rich.console import Console
+from rich.table import Table
+
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "afs", "lustre", "gpfs", "panfs", "fuse.sshfs", "autofs"}
+# A two-core cloud VM, Xeon at 2.1 GHz: nothing fast.
+REFERENCE = json.loads("""{
+ "cpu": {
+  "loop_ms": 193.016,
+  "waiting_pct": 0.0
+ },
+ "memory_ns": 288.1,
+ "echo": {
+  "median": 0.044,
+  "p99": 0.103,
+  "worst": 0.318
+ },
+ "display": {
+  "median": 0.029,
+  "p99": 0.063,
+  "worst": 0.138
+ },
+ "path": {
+  "folders": 19,
+  "on_network": 0,
+  "miss": {
+   "median": 0.191,
+   "p99": 0.375,
+   "worst": 0.375
+  }
+ },
+ "shell": {
+  "program_ms": 1.475,
+  "bare_shell_ms": 3.625,
+  "your_shell_ms": 15.889
+ },
+ "files": {
+  "Your home": {
+   "type": "ext4",
+   "tests": {
+    "look up a missing file": {
+     "median": 0.008,
+     "p99": 0.038,
+     "worst": 0.047
+    },
+    "read 4 KB": {
+     "median": 0.005,
+     "p99": 0.03,
+     "worst": 0.057
+    },
+    "save 4 KB and delete it": {
+     "median": 0.226,
+     "p99": 0.871,
+     "worst": 0.871
+    }
+   }
+  },
+  "/tmp": {
+   "type": "ext4",
+   "tests": {
+    "look up a missing file": {
+     "median": 0.012,
+     "p99": 0.043,
+     "worst": 0.043
+    },
+    "read 4 KB": {
+     "median": 0.008,
+     "p99": 0.035,
+     "worst": 0.041
+    },
+    "save 4 KB and delete it": {
+     "median": 0.26,
+     "p99": 0.96,
+     "worst": 0.96
+    }
+   }
+  }
+ },
+ "watch": {
+  "waking up late": {
+   "median": 0.163,
+   "p99": 0.298,
+   "worst": 1.33
+  },
+  "a little computing": {
+   "median": 2.088,
+   "p99": 3.669,
+   "worst": 4.419
+  },
+  "a look into your home": {
+   "median": 0.084,
+   "p99": 0.152,
+   "worst": 0.263
+  }
+ }
+}""")
+
+console = Console()
+
+
+def ms(seconds: float) -> float:
+    return round(seconds * 1000, 3)
+
+
+def spread(samples: list[float]) -> dict[str, float]:
+    ordered = sorted(samples)
+    return {
+        "median": ms(statistics.median(ordered)),
+        "p99": ms(ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]),
+        "worst": ms(ordered[-1]),
+    }
+
+
+def timed(action, count: int) -> list[float]:
+    samples = []
+    for _ in range(count):
+        start = time.perf_counter()
+        action()
+        samples.append(time.perf_counter() - start)
+    return samples
+
+
+def spin(rounds: int) -> int:
+    x = 1
+    for i in range(rounds):
+        x = (x * 1103515245 + i) & 0x7FFFFFFF
+    return x
+
+
+def cpu_test() -> dict[str, float]:
+    """The best run shows the CPU's speed; wall time beyond CPU time shows waiting for a turn."""
+    runs = []
+    for _ in range(7):
+        wall, cpu = time.perf_counter(), time.process_time()
+        spin(2_000_000)
+        runs.append((time.perf_counter() - wall, time.process_time() - cpu))
+    return {
+        "loop_ms": ms(min(cpu for _, cpu in runs)),
+        "waiting_pct": max(0.0, round(100 * (1 - sum(c for _, c in runs) / sum(w for w, _ in runs)), 1)),
+    }
+
+
+def memory_test() -> float:
+    """Nanoseconds per step of a walk through memory in random order, larger than most caches."""
+    size = 4_000_000
+    order = list(range(size))
+    random.Random(1).shuffle(order)
+    start = time.perf_counter()
+    at = 0
+    for _ in range(1_000_000):
+        at = order[at]
+    return round((time.perf_counter() - start) * 1000, 1)
+
+
+def filesystem_of(path: Path) -> str:
+    best, kind = "", "?"
+    for line in Path("/proc/self/mounts").read_text().splitlines():
+        _, mount, fs, *_ = line.split()
+        mount = mount.replace("\\040", " ")
+        if (path == Path(mount) or Path(mount) in path.parents) and len(mount) >= len(best):
+            best, kind = mount, fs
+    return kind
+
+
+def file_test(directory: Path) -> dict[str, dict[str, float]]:
+    with tempfile.TemporaryDirectory(prefix="quicksand-", dir=directory) as name:
+        work = Path(name)
+        (work / "there").write_bytes(b"x" * 4096)
+        numbers = iter(range(10**9))
+
+        def save() -> None:
+            path = work / f"f{next(numbers)}"
+            with path.open("wb") as file:
+                file.write(b"x" * 4096)
+                file.flush()
+                os.fsync(file.fileno())
+            path.unlink()
+
+        def missing() -> None:
+            (work / f"missing{next(numbers)}").exists()
+
+        return {
+            "look up a missing file": spread(timed(missing, 200)),
+            "read 4 KB": spread(timed((work / "there").read_bytes, 200)),
+            "save 4 KB and delete it": spread(timed(save, 50)),
+        }
+
+
+def path_test() -> dict[str, object]:
+    folders = [Path(p) for p in os.environ.get("PATH", "").split(":") if p]
+    network = [p for p in folders if filesystem_of(p.resolve()) in NETWORK_FS]
+
+    def search() -> None:
+        name = f"no-such-command-{random.random()}"
+        for folder in folders:
+            (folder / name).exists()
+
+    return {"folders": len(folders), "on_network": len(network), "miss": spread(timed(search, 50))}
+
+
+def run_quietly(argv: list[str]) -> None:
+    try:
+        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True, timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def shell_test() -> dict[str, float]:
+    shell = os.environ.get("SHELL", "/bin/bash")
+    if Path(shell).name != "bash":
+        shell = shutil.which("bash") or shell
+    return {
+        "program_ms": ms(statistics.median(timed(lambda: run_quietly(["/bin/true"]), 60))),
+        "bare_shell_ms": ms(statistics.median(timed(lambda: run_quietly([shell, "--norc", "--noprofile", "-c", ":"]), 20))),
+        "your_shell_ms": ms(statistics.median(timed(lambda: run_quietly([shell, "-i", "-c", ":"]), 3))),
+    }
+
+
+def echo_test() -> dict[str, float]:
+    """Send a byte to `cat` in a pseudo-terminal and wait for it: what each keypress needs at least."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp("cat", ["cat"])
+    try:
+        mode = termios.tcgetattr(fd)
+        mode[3] &= ~(termios.ECHO | termios.ICANON)
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+        time.sleep(0.2)
+
+        def round_trip() -> None:
+            os.write(fd, b"x")
+            os.read(fd, 1)
+
+        return spread(timed(round_trip, 500))
+    finally:
+        os.close(fd)
+        os.waitpid(pid, 0)
+
+
+def display_test() -> dict[str, float] | None:
+    library = ctypes.util.find_library("X11")
+    if not os.environ.get("DISPLAY") or not library:
+        return None
+    x11 = ctypes.CDLL(library)
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return None
+    try:
+        return spread(timed(lambda: x11.XSync(display, 0), 300))
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def watch(seconds: float, home: Path) -> dict[str, dict[str, float]]:
+    """Repeat small things for a while: short hangs hide from averages."""
+    late, cpu, files = [], [], []
+    with tempfile.TemporaryDirectory(prefix="quicksand-", dir=home) as name:
+        work = Path(name)
+        end = time.perf_counter() + seconds
+        count = 0
+        while time.perf_counter() < end:
+            late += [t - 0.01 for t in timed(lambda: time.sleep(0.01), 1)]
+            cpu += timed(lambda: spin(20_000), 1)
+            count += 1
+            files += timed(lambda: (work / f"missing{count}").exists(), 1)
+    return {"waking up late": spread(late), "a little computing": spread(cpu), "a look into your home": spread(files)}
+
+
+def load_report() -> dict[str, object]:
+    before = [int(n) for n in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
+    time.sleep(1)
+    after = [int(n) for n in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
+    delta = [b - a for a, b in zip(before, after)]
+    total = sum(delta[:8]) or 1
+    memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+    number = {k: int(memory[k].split()[0]) for k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")}
+    model = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                  if line.startswith("model name")), "?")
+    return {
+        "cpu": model,
+        "cores": os.cpu_count(),
+        "cores_allowed": len(os.sched_getaffinity(0)),
+        "load": round(os.getloadavg()[0], 1),
+        "busy_pct": round(100 * (1 - (delta[3] + delta[4]) / total)),
+        "disk_wait_pct": round(100 * delta[4] / total),
+        "stolen_pct": round(100 * delta[7] / total, 1),
+        "memory_free_pct": round(100 * number["MemAvailable"] / number["MemTotal"]),
+        "swap_used_mb": (number["SwapTotal"] - number["SwapFree"]) // 1024,
+    }
+
+
+def verdict(r: dict) -> list[str]:
+    said = []
+    ratio = r["cpu"]["loop_ms"] / REFERENCE["cpu"]["loop_ms"]
+    if ratio > 1.3:
+        said.append(f"[red]The CPU really is slow[/]: {ratio:.1f}x as long as a 2.1 GHz cloud VM.")
+    elif ratio < 0.75:
+        said.append(f"[green]The CPU is fast[/]: {1 / ratio:.1f}x the speed of a 2.1 GHz cloud VM.")
+    else:
+        said.append("[green]The CPU is ordinary[/]: about as fast as a 2.1 GHz cloud VM.")
+    if r["cpu"]["waiting_pct"] > 10 or r["watch"]["waking up late"]["p99"] > 5:
+        said.append("[red]Programs wait for their turn[/]: the machine is crowded, or its CPU is limited.")
+    if r["load"]["stolen_pct"] > 3:
+        said.append(f"[red]The host takes CPU away[/] from this VM: {r['load']['stolen_pct']}% stolen.")
+    if r["load"]["memory_free_pct"] < 8:
+        said.append("[red]Memory is nearly full.[/]")
+    for name, place in r["files"].items():
+        slow = place["tests"]["look up a missing file"]
+        if slow["median"] > 0.5 or slow["p99"] > 20:
+            said.append(f"[red]{name} is slow[/] ({place['type']}): {slow['median']} ms per look-up, {slow['p99']} ms at worst.")
+    hang = r["watch"]["a look into your home"]["worst"]
+    if hang > 100:
+        said.append(f"[red]Your home sometimes hangs[/]: one look-up took {hang:.0f} ms.")
+    if r["load"]["disk_wait_pct"] > 10:
+        said.append(f"[red]Programs wait for the disk[/]: {r['load']['disk_wait_pct']}% of the time.")
+    if r["path"]["miss"]["median"] > 5:
+        said.append(f"[red]Your PATH is slow[/]: {r['path']['miss']['median']} ms to miss a command, "
+                    f"{r['path']['on_network']} of {r['path']['folders']} folders are on the network.")
+    extra = r["shell"]["your_shell_ms"] - r["shell"]["bare_shell_ms"]
+    if extra > 300:
+        said.append(f"[red]Your shell start-up files cost {extra / 1000:.1f} s[/] for every new pane.")
+    if r["echo"]["p99"] > 5:
+        said.append("[red]Even a bare echo is uneven[/]: typing will stutter in any terminal.")
+    if r["display"] and r["display"]["median"] > 2:
+        said.append(f"[red]The display is far away[/]: {r['display']['median']} ms per round trip.")
+    if len(said) == 1:
+        said.append("[green]Nothing else stood out.[/] Try again when it feels slow, with a longer --watch, such as --watch 600.")
+    return said
+
+
+@click.command()
+@click.option("--dir", "directories", multiple=True, type=click.Path(path_type=Path, exists=True, file_okay=False),
+              help="Another folder to test, such as a project area. Can be repeated.")
+@click.option("--watch", "seconds", default=20.0, show_default=True, help="Seconds to look for short hangs.")
+@click.option("--save", type=click.Path(path_type=Path, dir_okay=False), help="Also write the numbers to this JSON file.")
+def main(directories: tuple[Path, ...], seconds: float, save: Path | None) -> None:
+    """Find out why this machine feels slow.
+
+    Takes about a minute, uses one core, and only writes small files that it deletes again.
+    """
+    home = Path.home()
+    places = {"Your home": home, "/tmp": Path("/tmp")} | {str(d): d.resolve() for d in directories}
+    r: dict = {}
+    with console.status("Measuring...") as status:
+        steps = {
+            "load": load_report, "cpu": cpu_test, "memory_ns": memory_test, "echo": echo_test, "display": display_test,
+            "path": path_test, "shell": shell_test,
+            "files": lambda: {n: {"type": filesystem_of(p.resolve()), "tests": file_test(p)} for n, p in places.items()},
+            "watch": lambda: watch(seconds, home),
+        }
+        for name, step in steps.items():
+            status.update(f"Measuring: {name}")
+            r[name] = step()
+
+    table = Table(title="quicksand", title_justify="left")
+    for column, justify in (("test", "left"), ("here", "right"), ("reference VM", "right")):
+        table.add_column(column, justify=justify)
+
+    def row(label: str, get, unit: str) -> None:
+        try:
+            reference = f"{get(REFERENCE)} {unit}"
+        except (KeyError, TypeError):
+            reference = "-"
+        table.add_row(label, f"{get(r)} {unit}", reference)
+
+    row("computing loop, CPU time", lambda x: x["cpu"]["loop_ms"], "ms")
+    row("  of the time spent waiting for a turn", lambda x: x["cpu"]["waiting_pct"], "%")
+    row("random walk through memory", lambda x: x["memory_ns"], "ns/step")
+    row("start a program", lambda x: x["shell"]["program_ms"], "ms")
+    row("start a bare shell", lambda x: x["shell"]["bare_shell_ms"], "ms")
+    row("start your shell", lambda x: x["shell"]["your_shell_ms"], "ms")
+    row("miss a command in PATH", lambda x: x["path"]["miss"]["median"], "ms")
+    row("terminal echo, median", lambda x: x["echo"]["median"], "ms")
+    row("terminal echo, p99", lambda x: x["echo"]["p99"], "ms")
+    if r["display"]:
+        row("display round trip", lambda x: x["display"]["median"], "ms")
+    for name, place in r["files"].items():
+        table.add_section()
+        for test in place["tests"]:
+            for part in ("median", "p99"):
+                row(f"{name} ({place['type']}): {test}, {part}", lambda x, n=name, t=test, p=part: x["files"][n]["tests"][t][p], "ms")
+    table.add_section()
+    for test in r["watch"]:
+        row(f"over {seconds:g} s: {test}, worst", lambda x, t=test: x["watch"][t]["worst"], "ms")
+    console.print(table)
+    load = r["load"]
+    console.print(f"Python {platform.python_version()}, {load['cpu']}, {load['cores_allowed']} of {load['cores']} cores, load {load['load']}, {load['busy_pct']}% busy, "
+                  f"{load['disk_wait_pct']}% disk wait, {load['memory_free_pct']}% memory free, {load['swap_used_mb']} MB swapped\n")
+    for line in verdict(r):
+        console.print("•", line)
+    if save:
+        save.write_text(json.dumps(r, indent=2) + "\n")
+        console.print(f"\nSaved to {save}")
+
+
+if __name__ == "__main__":
+    main()
