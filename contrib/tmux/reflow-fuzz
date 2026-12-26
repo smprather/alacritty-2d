@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Drive two tmux binaries with the same random output, resizes and layouts, and compare what they hold.
+
+reflow-fuzz STOCK PATCHED [--seeds N] [--first N] [--steps N]
+The screen, cursor and scrollback must be the same; so must the scrollback joined into unwrapped lines.
+"""
+import argparse, os, random, re, subprocess, sys, tempfile, time
+from pathlib import Path
+
+WORDS = ["error:", "漢字", "e\u0301a", "🙂", "src/net/core.c:12", "\t", "\x1b[31mred\x1b[0m", "\x1b[1;44mbar\x1b[m", "x" * 30, " ", "│", "─" * 9]
+
+NARROW = ["error:", "ok", "src/net/core.c:12", "\x1b[31mred\x1b[0m", "\x1b[1;44mbar\x1b[m", "x" * 30, " ", "│", "─" * 9]
+
+def looks(text):
+    """The text with every character's colours and attributes spelled out, so that redundant codes don't count."""
+    state, out = {}, []
+    for line in text.split("\n"):
+        cells = []
+        for esc, codes, char in re.findall(r"(\x1b\[([0-9;]*)m)|(.)", line) and [(m[0], m[1], m[2]) for m in re.findall(r"(\x1b\[([0-9;]*)m)|(.)", line)]:
+            if esc:
+                for c in codes.split(";"):
+                    n = int(c or 0)
+                    if n == 0: state = {}
+                    elif n in (39, 49): state.pop(n // 10, None)
+                    elif 30 <= n < 50: state = {**state, n // 10: n}
+                    else: state = {**state, n: 1}
+            else: cells.append((char, tuple(sorted(state.items()))))
+        while cells and cells[-1] == (" ", ()): cells.pop()
+        out.append("".join(c + ("" if not st else str(st)) for c, st in cells))
+    return "\n".join(out)
+
+class Tmux:
+    def __init__(self, exe, limit, panes):
+        self.dir = tempfile.TemporaryDirectory(prefix="rf-")
+        self.exe, self.env = exe, dict(os.environ, TMUX_TMPDIR=self.dir.name, TERM="xterm-256color", LANG="C.UTF-8")
+        self.fifos = []
+        conf = Path(self.dir.name, "c"); conf.write_text(f"set -g history-limit {limit}\nset -g status off\nset -g window-size manual\n")
+        for i in range(panes):
+            f = Path(self.dir.name, f"f{i}"); os.mkfifo(f); self.fifos.append(f)
+            cmd = f"stty raw -echo opost onlcr; exec cat <>{f}"
+            if i == 0: self("-f", str(conf), "new-session", "-d", "-x", "120", "-y", "40", cmd)
+            else: self("split-window", "-t", ":0", cmd); self("select-layout", "tiled")
+        self.out = [open(f, "wb", buffering=0) for f in self.fifos]
+        self.n = 0
+    def __call__(self, *a):
+        r = subprocess.run([self.exe, "-L", "rf", *a], env=self.env, capture_output=True)
+        return r.stdout.decode("utf8", "replace") if r.returncode == 0 else "ERR " + r.stderr.decode()
+    def write(self, pane, data):
+        self.n += 1
+        self.out[pane].write(data + f"\x1b]2;t{self.n}\x07".encode())
+        for _ in range(4000):
+            if self("display-message", "-p", "-t", f":0.%{pane}"[3:], "#{pane_title}").strip() == f"t{self.n}": return
+            time.sleep(0.002)
+        raise SystemExit("output did not arrive")
+    def close(self):
+        self("kill-server"); [o.close() for o in self.out]; self.dir.cleanup()
+
+def text(rng):
+    k = rng.random()
+    if k < 0.06: return "\x1b[H\x1b[2J"
+    if k < 0.08: return "\x1b[H\x1b[2J\x1b[3J"
+    if k < 0.12: return "\x1b[?1049h\x1b[Hfull screen program\r\n" + "z" * rng.randint(0, 300)
+    if k < 0.18: return "\x1b[?1049l"
+    if k < 0.24: return f"\x1b[{rng.randint(1,30)};{rng.randint(1,60)}H" + "at" * rng.randint(0, 9)
+    if k < 0.28: return "w" * rng.randint(1000, 9000)
+    out = []
+    for _ in range(rng.choice((1, 3, 40, 200))):
+        out.append("".join(rng.choice(WORDS) + rng.choice(("", " ")) for _ in range(rng.choice((0, 1, 4, 15, 40)))) + "\r\n")
+    if rng.random() < 0.4: out.append("$ unfinished " + "u" * rng.randint(0, 200))
+    return "".join(out)
+
+def run(seed, stock, patched, steps, strict):
+    rng = random.Random(seed)
+    limit = 100000 if seed % 3 else 400
+    panes = rng.choice((1, 2, 4))
+    pair = [Tmux(stock, limit, panes), Tmux(patched, limit, panes)]
+    log, cleared = [], [False] * panes
+    def both(*a):
+        r = [t(*a) for t in pair]; log.append(a); return r
+    def differ(what, a, b):
+        print(f"seed {seed} step {step}: {what} differs"); print("  last steps:", [repr(x)[:110] for x in log[-6:]])
+        la, lb = a.split("\n"), b.split("\n")
+        print("  lines", len(la), len(lb))
+        for i, (x, y) in enumerate(zip(la, lb)):
+            if x != y:
+                n = next((j for j, (c, d) in enumerate(zip(x, y)) if c != d), min(len(x), len(y)))
+                print("  first at", i, "of", len(la), "column", n, "lengths", len(x), len(y), repr(x[max(0, n - 30):n + 40]), "|", repr(y[max(0, n - 30):n + 40])); break
+        return False
+    try:
+        for step in range(steps):
+            k = rng.random()
+            if k < 0.45:
+                p, s = rng.randrange(panes), text(rng)
+                log.append((p, s[:60], len(s)))
+                if "\x1b[2J" in s: cleared[p] = True
+                for t in pair: t.write(p, s.encode())
+            elif k < 0.6 or panes == 1: both("resize-window", "-t", ":0", "-x", str(rng.randint(8, 200)), "-y", str(rng.randint(panes * 2 + 2, 60)))
+            elif k < 0.85: both("select-layout", "-t", ":0", rng.choice(("tiled", "even-horizontal", "even-vertical", "main-vertical", "main-horizontal")))
+            elif k < 0.95: both("resize-pane", "-t", f"%{rng.randrange(panes)}", rng.choice(("-L", "-R", "-U", "-D")), str(rng.randint(1, 20)))
+            else: both("resize-pane", "-Z", "-t", f"%{rng.randrange(panes)}")
+            for p in range(panes):
+                a, b = (t("display-message", "-p", "-t", f"%{p}", "#{pane_width}x#{pane_height} #{cursor_x},#{cursor_y} #{alternate_on}") for t in pair)
+                # after a clear, how much comes back into view when growing is arbitrary: only the text counts
+                if strict and not cleared[p] and limit > 1000:
+                    if a != b: return differ(f"pane {p} cursor", a, b)
+                    a, b = (t("capture-pane", "-p", "-e", "-t", f"%{p}") for t in pair)
+                    if looks(a) != looks(b): return differ(f"pane {p} screen", looks(a), looks(b))
+                elif strict and limit > 1000:          # on the same text, wherever that is on the screen
+                    got = []
+                    for t in pair:
+                        x, y = map(int, t("display-message", "-p", "-t", f"%{p}", "#{cursor_x} #{cursor_y}").split())
+                        got.append(f"{x} {t('capture-pane', '-p', '-t', f'%{p}').split(chr(10))[y].rstrip()!r}")
+                    if got[0] != got[1]: return differ(f"pane {p} (cleared) line of the cursor", *got)
+            if rng.random() < 0.12 or step == steps - 1:
+                for p in range(panes):
+                    alt = pair[0]("display-message", "-p", "-t", f"%{p}", "#{alternate_on}").strip() == "1"
+                    if rng.random() < 0.3:      # through copy mode
+                        for t in pair: t("copy-mode", "-t", f"%{p}"); t("send-keys", "-X", "-t", f"%{p}", "history-top"); t("send-keys", "-X", "-t", f"%{p}", "cancel")
+                    if alt and step != steps - 1: continue
+                    if alt:
+                        for t in pair: t.write(p, b"\x1b[?1049l")
+                    for flags in (("-J",), ()) if strict else (("-J",),):
+                        a, b = (t("capture-pane", "-p", *(("-e",) if strict else ()), *flags, "-S", "-", "-E", "-", "-t", f"%{p}") for t in pair)
+                        if cleared[p]: a, b = a.rstrip("\n"), b.rstrip("\n")
+                        if limit < 1000:          # the oldest lines may have been dropped at other times
+                            if not flags: continue
+                            a, b = a.split("\n"), b.split("\n"); n = min(len(a), len(b)) - 1; a, b = "\n".join(a[-n:]), "\n".join(b[-n:])
+                        a, b = looks(a), looks(b)
+                        if a != b: return differ(f"pane {p} scrollback {flags}", a, b)
+        return True
+    finally:
+        for t in pair: t.close()
+
+ap = argparse.ArgumentParser(); ap.add_argument("stock"); ap.add_argument("patched")
+ap.add_argument("--seeds", type=int, default=30); ap.add_argument("--first", type=int, default=1); ap.add_argument("--steps", type=int, default=60)
+ap.add_argument("--strict", action="store_true", help="also colour codes, the screen and the cursor after every step"); ap.add_argument("--narrow", action="store_true", help="no wide characters, combining marks or tabs"); o = ap.parse_args()
+if o.narrow: WORDS = NARROW
+good = sum(run(s, o.stock, o.patched, o.steps, o.strict) for s in range(o.first, o.first + o.seeds))
+print(f"{good} of {o.seeds} runs the same"); sys.exit(good != o.seeds)
