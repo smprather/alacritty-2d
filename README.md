@@ -1,3 +1,5 @@
+# alacritty-2d
+
 > [!NOTE]
 > **alacritty-2d** is an experimental fork of [Alacritty](https://github.com/alacritty/alacritty),
 > not affiliated with the Alacritty project. It adds a CPU renderer for X11 built on VTE's
@@ -12,6 +14,45 @@
 > `vtedraw/vte/` holds unmodified files from VTE 0.84.2 (LGPL-3.0-or-later; see the `COPYING`
 > files there). Everything else keeps Alacritty's Apache-2.0/MIT terms. Report bugs in this
 > fork here, not upstream.
+
+## How it compares
+
+On a machine without a GPU, seen through a remote desktop, with five or six panes in tmux:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/bench/2026-12-26-terminals-dark.svg">
+  <img alt="Time from key to screen in tmux, over NX and TigerVNC, for Alacritty on software OpenGL, gnome-terminal and alacritty-2d. The numbers are in docs/bench/2026-12-26-terminals.md." src="docs/bench/2026-12-26-terminals-light.svg" width="600">
+</picture>
+
+What it costs while one pane pours out 2,000 lines a second and you type in another:
+
+| | Alacritty, software OpenGL | alacritty-2d | gnome-terminal |
+|---|---:|---:|---:|
+| NX: Terminal CPU, % of a core | 26 | **5.0** | 16 |
+| TigerVNC: Terminal CPU, % of a core | 103 | **5.7** | 16 |
+| NX: Display server CPU, % of a core | 23 | **11** | 44 |
+| TigerVNC: Display server CPU, % of a core | 40 | **22** | 55 |
+| NX: Data sent, kB/s | 902 | **30** | 168 |
+| TigerVNC: Data sent, kB/s | 2,888 | **1,923** | 3,175 |
+| TigerVNC: memory, MB | 139 | **30** | 38 |
+| TigerVNC: window on screen after start, ms | 121 | **52** | 173 |
+
+**Bold** is clearly best: more than 5% ahead, and none of its three runs overlaps another terminal's.
+
+- **Not faster everywhere.** Switching tmux layouts is level with gnome-terminal, and so is scrolling in nvim.
+- **Same conditions.** DejaVu Sans Mono 12, grayscale antialiasing, slight hinting, 10x19 pixel cells, 191x56
+  cells in a 1920x1080 window, same colours and scrollback. Alacritty and alacritty-2d draw the test page
+  identically, to the pixel. gnome-terminal differs slightly in how it blends the edges of letters.
+- **Real NoMachine is not tested.** NX here is the open-source nxagent 3.5.99, over a simulated 25 ms round trip.
+  Unmodified Alacritty does not start on it, so there it runs with this fork's input fallback added.
+- **Versions.** Alacritty 407c3980, which this fork is based on, on Mesa's llvmpipe; gnome-terminal 3.52 with
+  VTE 0.76 (Ubuntu 24.04). Two cores at 2.1 GHz: software OpenGL uses every core it gets, so more cores will help it.
+
+[All results, ranges and method](docs/bench/2026-12-26-terminals.md)
+
+---
+
+The rest of this page is Alacritty's own README.
 
 <p align="center">
     <img width="200" alt="Alacritty Logo" src="https://raw.githubusercontent.com/alacritty/alacritty/master/extra/logo/compat/alacritty-term%2Bscanlines.png">
