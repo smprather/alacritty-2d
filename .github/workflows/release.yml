@@ -1,13 +1,17 @@
 name: Release
 
-# Builds both tarballs. A tag vVERSION, matching the version in alacritty/Cargo.toml, publishes them.
+# Builds both tarballs on every push to main. While the version in alacritty/Cargo.toml has no
+# published release, they are also put into a draft release for it. Publishing that draft on GitHub
+# is the last step and makes the tag: releases here are immutable, so nothing can be added later.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
 
 jobs:
   build:
@@ -21,11 +25,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check the version
-        if: github.ref_type == 'tag'
-        run: |
-          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' alacritty/Cargo.toml | head -n1)
-          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, version $version"; exit 1; }
       - name: Build for RHEL 8
         if: matrix.platform == 'el8'
         run: packaging/el8/build --out dist
@@ -37,21 +36,38 @@ jobs:
             libxcb1-dev libxkbcommon-dev scdoc
           packaging/ubuntu/build dist
       - uses: actions/upload-artifact@v4
-        if: github.ref_type != 'tag'
         with:
           name: ${{ matrix.platform }}
           path: dist/
-      - name: Publish
-        if: github.ref_type == 'tag'
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes=docs/releases/${GITHUB_REF_NAME#v}.md
-          # Made by whoever pushed the tag, by the other job, or else here.
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "alacritty-2d ${GITHUB_REF_NAME#v}" --notes-file "$notes" ||
-            gh release view "$GITHUB_REF_NAME" >/dev/null
-          if [ -z "$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)" ]; then
-            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
-          fi
-          gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' alacritty/Cargo.toml | head -n1)
+          tag=v$version
+          state=$(gh release list --limit 100 --json tagName,isDraft \
+            --jq ".[] | select(.tagName == \"$tag\") | if .isDraft then \"draft\" else \"published\" end")
+          case $state in
+          *published*)
+            echo "$tag is published already; raise the version to make a new release"
+            exit 0 ;;
+          draft) gh release delete "$tag" --yes ;;
+          esac
+          (cd dist && sha256sum -c ./*.sha256)
+          for platform in el8 ubuntu24.04; do
+            test -f "dist/alacritty-2d-$version-$platform-x86_64.tar.gz"
+            test -f "dist/alacritty-2d-$version-$platform-x86_64.tar.gz.sha256"
+          done
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "alacritty-2d $version" \
+            --notes-file "docs/releases/$version.md" dist/*.tar.gz dist/*.sha256
