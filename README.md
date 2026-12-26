@@ -28,18 +28,21 @@ What it costs while one pane pours out 2,000 lines a second and you type in anot
 
 | | Alacritty, software OpenGL | alacritty-2d | gnome-terminal |
 |---|---:|---:|---:|
-| NX: Terminal CPU, % of a core | 26 | **5.0** | 16 |
-| TigerVNC: Terminal CPU, % of a core | 103 | **5.7** | 16 |
-| NX: Display server CPU, % of a core | 23 | **11** | 44 |
-| TigerVNC: Display server CPU, % of a core | 40 | **22** | 55 |
-| NX: Data sent, kB/s | 902 | **30** | 168 |
-| TigerVNC: Data sent, kB/s | 2,888 | **1,923** | 3,175 |
-| TigerVNC: memory, MB | 139 | **30** | 38 |
-| TigerVNC: window on screen after start, ms | 121 | **52** | 173 |
+| NX: terminal CPU, % of a core | 26 | **5.6** | 18 |
+| TigerVNC: terminal CPU, % of a core | 101 | **6.5** | 18 |
+| NX: display server CPU, % of a core | 24 | **12** | 48 |
+| TigerVNC: display server CPU, % of a core | 41 | **23** | 64 |
+| NX: data sent, kB/s | 889 | **29** | 164 |
+| TigerVNC: data sent, kB/s | 2,793 | **1,940** | 3,231 |
+| TigerVNC: memory, MB | 140 | **29** | 38 |
+| TigerVNC: window on screen after start, ms | 133 | **51** | 192 |
 
 **Bold** is clearly best: more than 5% ahead, and none of its three runs overlaps another terminal's.
 
-- **Not faster everywhere.** Switching tmux layouts is level with gnome-terminal, and so is scrolling in nvim.
+- **Not faster everywhere.** Its lead over gnome-terminal in switching tmux layouts is within the noise, and
+  scrolling in nvim is slightly slower than there.
+- **Zoom over NX:** two of the three runs of Alacritty failed, as nothing appeared within 1.5 seconds, so its
+  figure is from one run.
 - **Same conditions.** DejaVu Sans Mono 12, grayscale antialiasing, slight hinting, 10x19 pixel cells, 191x56
   cells in a 1920x1080 window, same colours and scrollback. Alacritty and alacritty-2d draw the test page
   identically, to the pixel. gnome-terminal differs slightly in how it blends the edges of letters.
@@ -49,6 +52,9 @@ What it costs while one pane pours out 2,000 lines a second and you type in anot
   VTE 0.76 (Ubuntu 24.04). Two cores at 2.1 GHz: software OpenGL uses every core it gets, so more cores will help it.
 
 [All results, ranges and method](docs/bench/2026-12-26-terminals.md)
+
+**With a long tmux history, tmux itself is the slowest part** of a layout change, in any terminal:
+[patches for tmux 3.8](contrib/tmux/README.md) take that from 64 to 2 ms with 10,000 lines in each of six panes.
 
 ---
 

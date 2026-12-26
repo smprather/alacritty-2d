@@ -1,8 +1,10 @@
 # Alacritty on software OpenGL, alacritty-2d and gnome-terminal
 
-Measured 2026-12-25 and 26 on a two-core Ubuntu 24.04 VM (Xeon, 2.1 GHz) without a GPU. The harness is on branch
+Measured 2026-12-26 on a two-core Ubuntu 24.04 VM (Xeon, 2.1 GHz) without a GPU. The harness is on branch
 `bench-xtrp`: `bench/frontpage run --out DIR`, then `bench/frontpage-report DIR --out DIR2`. Its raw records are in
-`results/frontpage` there. 162 runs, three per figure; none failed and every key got a visible answer.
+`results/frontpage` there. 180 runs, three per figure. Two failed, both of Alacritty zooming over NX, where nothing
+was painted within 1.5 seconds: its zoom and unzoom figures there are from one run. Three of its 108 keys for
+layouts and windows over NX got no visible answer in time either.
 
 **Bold** is clearly best: more than 5% ahead of both others, and none of its runs overlaps one of theirs.
 
@@ -14,43 +16,45 @@ Open-source nxagent, the closest stand-in for NoMachine; 25 ms network round tri
 
 | | Alacritty, software OpenGL | alacritty-2d | gnome-terminal |
 |---|---:|---:|---:|
-| Type a key, logs ticking in two panes (ms) | 89 | **28** | 40 |
-| Type a key while another pane floods (ms) | 287 | **33** | 47 |
-| Scroll one line in less (ms) | 234 | **30** | 44 |
-| Switch the tmux layout (ms) | 323 | 65 | 59 |
-| Zoom a pane (ms) | 150 | **45** | 66 |
-| Unzoom it (ms) | 347 | **60** | 88 |
-| Drag a pane border: how far it trails (ms) | 767 | **69** | 84 |
-| Terminal CPU while a pane floods (% of a core) | 26 | **5.0** | 16 |
-| Display server CPU while a pane floods (% of a core) | 23 | **11** | 44 |
-| Data sent while a pane floods (kB/s) | 902 | **30** | 168 |
-| Data sent per layout switch (kB) | 252 | 3.0 | 3.4 |
-| `cat` a 60 MB file (MB/s, more is better) | 41 | **57** | 34 |
-| The same in one half of tmux (MB/s, more is better) | 6.9 | 9.5 | 9.4 |
-| 2,000 scroll steps in nvim (s) | 0.71 | 0.50 | 0.41 |
-| Window on screen after start (ms) | 152 | **60** | 208 |
-| Memory (MB) | 139 | **30** | 38 |
+| Type a key, logs ticking in two panes (ms) | 166 | **28** | 41 |
+| Type a key while another pane floods (ms) | 287 | **33** | 48 |
+| Scroll one line in less (ms) | 164 | **30** | 43 |
+| Switch the tmux layout (ms) | 240 | 54 | 61 |
+| Switch to another tmux window (ms) | 149 | 48 | 55 |
+| Zoom a pane (ms) | 416 | **48** | 66 |
+| Unzoom it (ms) | 268 | **62** | 89 |
+| Drag a pane border: how far it trails (ms) | 695 | **71** | 87 |
+| Terminal CPU while a pane floods (% of a core) | 26 | **5.6** | 18 |
+| Display server CPU while a pane floods (% of a core) | 24 | **12** | 48 |
+| Data sent while a pane floods (kB/s) | 889 | **29** | 164 |
+| Data sent per layout switch (kB) | 249 | 3.3 | 3.8 |
+| `cat` a 60 MB file (MB/s, more is better) | 32 | **47** | 33 |
+| The same in one half of tmux (MB/s, more is better) | 6.0 | 9.1 | 8.9 |
+| 2,000 scroll steps in nvim (s) | 0.81 | 0.56 | 0.43 |
+| Window on screen after start (ms) | 153 | **69** | 203 |
+| Memory (MB) | 140 | **29** | 38 |
 
 <details><summary>Lowest and highest of the runs</summary>
 
 | | Alacritty, software OpenGL | alacritty-2d | gnome-terminal |
 |---|---:|---:|---:|
-| Type a key, logs ticking in two panes (ms) | 85 to 180 | 28 to 28 | 38 to 42 |
-| Type a key while another pane floods (ms) | 263 to 317 | 32 to 34 | 44 to 51 |
-| Scroll one line in less (ms) | 225 to 292 | 30 to 30 | 42 to 44 |
-| Switch the tmux layout (ms) | 165 to 364 | 61 to 68 | 58 to 65 |
-| Zoom a pane (ms) | 135 to 152 | 44 to 47 | 62 to 67 |
-| Unzoom it (ms) | 152 to 413 | 59 to 64 | 84 to 102 |
-| Drag a pane border: how far it trails (ms) | 740 to 926 | 61 to 70 | 74 to 97 |
-| Terminal CPU while a pane floods (% of a core) | 26 to 27 | 4.7 to 5.3 | 16 to 19 |
-| Display server CPU while a pane floods (% of a core) | 22 to 23 | 10 to 11 | 44 to 49 |
-| Data sent while a pane floods (kB/s) | 876 to 920 | 28 to 30 | 162 to 169 |
-| Data sent per layout switch (kB) | 247 to 274 | 2.7 to 3.6 | 3.4 to 3.5 |
-| `cat` a 60 MB file (MB/s, more is better) | 30 to 41 | 53 to 59 | 33 to 44 |
-| The same in one half of tmux (MB/s, more is better) | 5.7 to 7.6 | 8.5 to 10 | 8.9 to 9.6 |
-| 2,000 scroll steps in nvim (s) | 0.61 to 0.92 | 0.41 to 0.58 | 0.39 to 0.46 |
-| Window on screen after start (ms) | 149 to 156 | 57 to 67 | 173 to 244 |
-| Memory (MB) | 139 to 139 | 30 to 30 | 37 to 38 |
+| Type a key, logs ticking in two panes (ms) | 87 to 187 | 28 to 28 | 40 to 41 |
+| Type a key while another pane floods (ms) | 268 to 312 | 33 to 35 | 47 to 52 |
+| Scroll one line in less (ms) | 140 to 196 | 30 to 30 | 42 to 46 |
+| Switch the tmux layout (ms) | 179 to 280 | 54 to 58 | 57 to 65 |
+| Switch to another tmux window (ms) | 126 to 150 | 46 to 53 | 51 to 56 |
+| Zoom a pane (ms) | 416 to 416 | 43 to 48 | 63 to 74 |
+| Unzoom it (ms) | 268 to 268 | 48 to 66 | 83 to 110 |
+| Drag a pane border: how far it trails (ms) | 692 to 787 | 61 to 72 | 77 to 88 |
+| Terminal CPU while a pane floods (% of a core) | 25 to 26 | 5.0 to 5.7 | 18 to 19 |
+| Display server CPU while a pane floods (% of a core) | 23 to 24 | 11 to 12 | 48 to 50 |
+| Data sent while a pane floods (kB/s) | 879 to 908 | 28 to 29 | 153 to 165 |
+| Data sent per layout switch (kB) | 243 to 260 | 2.8 to 3.5 | 3.4 to 4.1 |
+| `cat` a 60 MB file (MB/s, more is better) | 30 to 40 | 47 to 55 | 25 to 43 |
+| The same in one half of tmux (MB/s, more is better) | 5.7 to 7.4 | 7.3 to 9.9 | 8.2 to 9.5 |
+| 2,000 scroll steps in nvim (s) | 0.69 to 0.83 | 0.46 to 0.63 | 0.41 to 0.46 |
+| Window on screen after start (ms) | 150 to 160 | 55 to 76 | 187 to 220 |
+| Memory (MB) | 140 to 140 | 29 to 29 | 38 to 38 |
 
 </details>
 
@@ -60,43 +64,45 @@ Same machine, no network delay.
 
 | | Alacritty, software OpenGL | alacritty-2d | gnome-terminal |
 |---|---:|---:|---:|
-| Type a key, logs ticking in two panes (ms) | 12 | **1.1** | 14 |
-| Type a key while another pane floods (ms) | 36 | **3.2** | 9.1 |
-| Scroll one line in less (ms) | 23 | **2.6** | 8.3 |
-| Switch the tmux layout (ms) | 82 | 22 | 22 |
-| Zoom a pane (ms) | 46 | **13** | 39 |
-| Unzoom it (ms) | 80 | **18** | 52 |
-| Drag a pane border: how far it trails (ms) | 122 | **22** | 65 |
-| Terminal CPU while a pane floods (% of a core) | 103 | **5.7** | 16 |
-| Display server CPU while a pane floods (% of a core) | 40 | **22** | 55 |
-| Data sent while a pane floods (kB/s) | 2,888 | **1,923** | 3,175 |
-| Data sent per layout switch (kB) | 362 | 354 | **333** |
-| `cat` a 60 MB file (MB/s, more is better) | 52 | **64** | 46 |
-| The same in one half of tmux (MB/s, more is better) | 6.5 | **10** | 9.2 |
-| 2,000 scroll steps in nvim (s) | 0.43 | 0.48 | 0.38 |
-| Window on screen after start (ms) | 121 | **52** | 173 |
-| Memory (MB) | 139 | **30** | 38 |
+| Type a key, logs ticking in two panes (ms) | 15 | **1.1** | 13 |
+| Type a key while another pane floods (ms) | 43 | **3.7** | 17 |
+| Scroll one line in less (ms) | 26 | **2.6** | 10 |
+| Switch the tmux layout (ms) | 66 | 19 | 20 |
+| Switch to another tmux window (ms) | 55 | **8.8** | 12 |
+| Zoom a pane (ms) | 41 | **14** | 42 |
+| Unzoom it (ms) | 78 | **16** | 38 |
+| Drag a pane border: how far it trails (ms) | 117 | **36** | 55 |
+| Terminal CPU while a pane floods (% of a core) | 101 | **6.5** | 18 |
+| Display server CPU while a pane floods (% of a core) | 41 | **23** | 64 |
+| Data sent while a pane floods (kB/s) | 2,793 | **1,940** | 3,231 |
+| Data sent per layout switch (kB) | 361 | 363 | **333** |
+| `cat` a 60 MB file (MB/s, more is better) | 50 | **62** | 33 |
+| The same in one half of tmux (MB/s, more is better) | 6.5 | 8.9 | 9.3 |
+| 2,000 scroll steps in nvim (s) | 0.40 | 0.50 | 0.38 |
+| Window on screen after start (ms) | 133 | **51** | 192 |
+| Memory (MB) | 140 | **29** | 38 |
 
 <details><summary>Lowest and highest of the runs</summary>
 
 | | Alacritty, software OpenGL | alacritty-2d | gnome-terminal |
 |---|---:|---:|---:|
-| Type a key, logs ticking in two panes (ms) | 11 to 15 | 0.99 to 1.1 | 13 to 15 |
-| Type a key while another pane floods (ms) | 30 to 46 | 2.6 to 3.6 | 8.7 to 9.2 |
-| Scroll one line in less (ms) | 22 to 27 | 2.4 to 2.6 | 8.1 to 8.8 |
-| Switch the tmux layout (ms) | 61 to 102 | 20 to 24 | 19 to 23 |
-| Zoom a pane (ms) | 37 to 53 | 11 to 14 | 38 to 43 |
-| Unzoom it (ms) | 76 to 85 | 16 to 22 | 48 to 62 |
-| Drag a pane border: how far it trails (ms) | 117 to 132 | 18 to 46 | 56 to 67 |
-| Terminal CPU while a pane floods (% of a core) | 102 to 103 | 5.1 to 6.4 | 16 to 17 |
-| Display server CPU while a pane floods (% of a core) | 39 to 40 | 20 to 23 | 53 to 60 |
-| Data sent while a pane floods (kB/s) | 2,885 to 3,259 | 1,877 to 1,951 | 3,173 to 3,300 |
-| Data sent per layout switch (kB) | 360 to 362 | 354 to 354 | 333 to 333 |
-| `cat` a 60 MB file (MB/s, more is better) | 51 to 54 | 64 to 65 | 32 to 48 |
-| The same in one half of tmux (MB/s, more is better) | 6.4 to 7.2 | 9.8 to 10 | 9.0 to 9.5 |
-| 2,000 scroll steps in nvim (s) | 0.39 to 0.44 | 0.41 to 0.61 | 0.37 to 0.49 |
-| Window on screen after start (ms) | 117 to 136 | 47 to 58 | 167 to 183 |
-| Memory (MB) | 139 to 139 | 29 to 30 | 38 to 38 |
+| Type a key, logs ticking in two panes (ms) | 13 to 17 | 1.0 to 1.4 | 11 to 13 |
+| Type a key while another pane floods (ms) | 37 to 49 | 3.2 to 3.9 | 9.2 to 19 |
+| Scroll one line in less (ms) | 24 to 27 | 2.1 to 2.9 | 8.4 to 10 |
+| Switch the tmux layout (ms) | 48 to 74 | 17 to 19 | 18 to 22 |
+| Switch to another tmux window (ms) | 35 to 73 | 8.8 to 9.7 | 12 to 12 |
+| Zoom a pane (ms) | 34 to 45 | 12 to 14 | 39 to 43 |
+| Unzoom it (ms) | 67 to 87 | 14 to 21 | 24 to 50 |
+| Drag a pane border: how far it trails (ms) | 108 to 132 | 26 to 36 | 55 to 58 |
+| Terminal CPU while a pane floods (% of a core) | 99 to 102 | 5.8 to 7.2 | 17 to 18 |
+| Display server CPU while a pane floods (% of a core) | 40 to 42 | 22 to 25 | 62 to 64 |
+| Data sent while a pane floods (kB/s) | 2,781 to 2,935 | 1,903 to 1,953 | 3,199 to 3,283 |
+| Data sent per layout switch (kB) | 359 to 362 | 363 to 364 | 333 to 333 |
+| `cat` a 60 MB file (MB/s, more is better) | 47 to 53 | 58 to 63 | 31 to 43 |
+| The same in one half of tmux (MB/s, more is better) | 6.3 to 7.0 | 8.7 to 9.4 | 8.5 to 9.5 |
+| 2,000 scroll steps in nvim (s) | 0.39 to 0.42 | 0.47 to 0.51 | 0.38 to 0.46 |
+| Window on screen after start (ms) | 117 to 159 | 46 to 63 | 169 to 223 |
+| Memory (MB) | 138 to 140 | 29 to 29 | 38 to 38 |
 
 </details>
 
@@ -122,7 +128,7 @@ a little differently. Over NX, Alacritty's picture is also slightly blurred, bec
 - **Two cores.** llvmpipe spreads its drawing over every core, and here it shares two with the display server, tmux
   and the viewer. On a machine with many free cores Alacritty will do better than this, at the cost of using them.
 - **Versions.** gnome-terminal is 3.52.0 with VTE 0.76.0 and GTK 3.24.41, as Ubuntu 24.04 ships it. RHEL 8 has an
-  older one, not tested. Alacritty is 407c3980, the commit this fork is based on, with Mesa 25.2.8. alacritty-2d is b43a76ff.
+  older one, not tested. Alacritty is 407c3980, the commit this fork is based on, with Mesa 25.2.8. alacritty-2d is 2026.12.1.
   The others are TigerVNC 1.13.1 and nvim 0.9.5.
 
 ## How to read the rows
@@ -134,4 +140,5 @@ a little differently. Over NX, Alacritty's picture is also slightly blurred, bec
 - Over NX the time ends when the picture is on the viewer's screen. Over TigerVNC it ends when the terminal's
   window has changed on the server.
 - "While a pane floods": one pane prints 2,000 lines a second and another ticks, while keys are typed in a third.
+- Another tmux window: two windows of six panes each, going back and forth between them.
 - Border drag: from the last mouse move to the last paint, after a 20-cell drag at 60 moves a second.
