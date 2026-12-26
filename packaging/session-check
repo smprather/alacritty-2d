@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Check whether this terminal works in the current X session, for example inside NoMachine.
+# Prints a short report and saves it, without host or user names, to session-check.txt.
+set -u
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# Second half: runs inside the terminal and shows what the mouse and keyboard send.
+if [ "${1-}" = --inside ]; then
+    out=$2
+    old=$(stty -g)
+    trap 'printf "\e[?1002l\e[?1006l"; stty "$old"' EXIT
+    stty -echo -icanon min 1 time 0
+    printf '\e[?1002h\e[?1006h\e[2J\e[H'
+    printf '\e[1mBold\e[0m \e[3mitalic\e[0m \e[4:3mcurly\e[0m \e[31mred\e[0m \e[42m green \e[0m  ┌──┬──┐ ╭──╮ █▓▒░\n\n'
+    printf 'In this window:\n  1. turn the mouse wheel ONE step up\n  2. click once with the left button\n'
+    printf '  3. drag a little with the left button held\n  4. type abc\n  5. press q to finish\n\n'
+    wheel=0 press=0 release=0 drag=0 keys=
+    while IFS= read -rsn1 -t 180 c; do
+        if [ "$c" = $'\e' ]; then
+            seq=
+            while IFS= read -rsn1 -t 1 c; do
+                seq+=$c
+                case $c in [A-Za-z~]) break ;; esac
+            done
+            case $seq in
+                '[<64;'*M) wheel=$((wheel + 1)) ;;
+                '[<0;'*M) press=$((press + 1)) ;;
+                '[<0;'*m) release=$((release + 1)) ;;
+                '[<32;'*M) drag=$((drag + 1)) ;;
+            esac
+        elif [ "$c" = q ]; then
+            break
+        else
+            keys+=$c
+        fi
+        printf '\r\e[Kwheel up %d   presses %d   releases %d   drag moves %d   keys %q' \
+            "$wheel" "$press" "$release" "$drag" "$keys"
+    done
+    {
+        echo "wheel reports for one step up: $wheel (should be 1)"
+        echo "left button: $press presses, $release releases, $drag drag moves"
+        printf 'keys typed: %q (should be abc)\n' "$keys"
+    } >> "$out"
+    exit 0
+fi
+
+if [ "${1-}" = -h ] || [ "${1-}" = --help ]; then
+    echo "usage: session-check [ALACRITTY]    run inside the X session to check"
+    exit 0
+fi
+
+terminal=${1:-$here/alacritty}
+report=$PWD/session-check.txt
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+
+if [ -z "${DISPLAY-}" ]; then
+    echo "DISPLAY is not set: run this inside the desktop session." >&2
+    exit 1
+fi
+printf '[debug]\nrenderer = "cpu"\n[font]\nsize = 12\n' > "$work/config.toml"
+
+{
+    "$terminal" --version
+    if command -v xdpyinfo > /dev/null; then
+        for extension in XInputExtension RENDER MIT-SHM XKEYBOARD; do
+            xdpyinfo -ext "$extension" 2>&1 | grep -E "^$extension +version" ||
+                echo "$extension missing"
+        done
+        xdpyinfo | grep -qE '^ +RANDR$' || echo "RANDR missing"
+        xdpyinfo | grep -E '^(vendor string|vendor release|version number)|dimensions:|resolution:|depth of root'
+    else
+        echo "xdpyinfo is missing (package xorg-x11-utils), so extensions were not listed"
+    fi
+} 2>&1 | tee "$report"
+
+echo "Opening the terminal; follow the steps in its window."
+"$terminal" --config-file "$work/config.toml" -v -e bash "$here/$(basename "$0")" --inside "$work/inside" \
+    > "$work/log" 2>&1
+status=$?
+
+{
+    echo "terminal exit status: $status (should be 0)"
+    cat "$work/inside" 2> /dev/null || echo "the program inside the terminal did not finish"
+    grep -iE 'warn|error|panick' "$work/log" | sed -E 's/^\[[^]]*\] //; s#/(home|tmp)/[^ ]*#PATH#g' | sort -u | head -n 10
+} | tee -a "$report"
+echo
+echo "Saved to $report"

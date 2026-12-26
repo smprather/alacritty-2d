@@ -62,6 +62,7 @@ inside() {
     mkdir -p "$stage"/share/{terminfo,applications,doc/alacritty/licenses}
     mkdir -p "$stage"/share/icons/hicolor/scalable/apps
     tic -xe alacritty,alacritty-direct -o "$stage/share/terminfo" extra/alacritty.info
+    install -m755 packaging/session-check "$stage/bin/"
     install -m644 extra/linux/Alacritty.desktop "$stage/share/applications/"
     install -m644 extra/logo/alacritty-term.svg \
         "$stage/share/icons/hicolor/scalable/apps/Alacritty.svg"

@@ -38,6 +38,10 @@ libraries do not provide, or links a GPU library.
 Unpack anywhere and put `bin/` in `PATH`. Copy `share/terminfo/*` to
 `~/.terminfo/` for hosts that lack the `alacritty` entry.
 
+To see whether it works in a session of yours, such as NoMachine's, run
+`bin/session-check` in it. It lists the X server's extensions, asks for a few
+mouse and keyboard steps, and saves the result to `session-check.txt`.
+
 The OpenGL renderer is still the default. Without a GPU, put this in
 `~/.config/alacritty/alacritty.toml`:
 
